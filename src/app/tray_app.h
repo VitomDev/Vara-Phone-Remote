@@ -52,6 +52,8 @@ private:
 
     void ShowWindow();
     void OnWindowClosed();
+    // The window's close button: keep running in the background, or exit.
+    void OnCloseRequested();
     void CopyLink();
     void OpenSettings();
     bool ApplySettings(const Settings& settings, bool autostart, std::wstring& error);

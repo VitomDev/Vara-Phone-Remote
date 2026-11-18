@@ -40,6 +40,9 @@ public:
     std::function<void()> onNewLink;
     std::function<void()> onPauseResume;
     std::function<void()> onSettings;
+    // The close button: the app asks whether to keep running or exit.
+    std::function<void()> onCloseRequested;
+    // Hidden with Esc (or after "keep running"): Vara stays in the tray.
     std::function<void()> onClosed;
 
     MainWindow() = default;

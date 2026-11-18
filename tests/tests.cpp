@@ -544,7 +544,8 @@ TEST(SavesSettings) {
     RegDeleteTreeW(HKEY_CURRENT_USER, kTestSettingsKey);
     Settings defaults = Settings::Load(kTestSettingsKey);
     CHECK(defaults.port == kDefaultPort && defaults.stableLink && defaults.approveNewDevices && defaults.allowPower &&
-          defaults.notifyConnections && defaults.token.empty() && defaults.devices.empty());
+          defaults.notifyConnections && defaults.askOnClose && !defaults.closeExits && defaults.token.empty() &&
+          defaults.devices.empty());
 
     Settings settings;
     settings.port = 9000;
@@ -552,13 +553,16 @@ TEST(SavesSettings) {
     settings.approveNewDevices = false;
     settings.allowPower = false;
     settings.notifyConnections = false;
+    settings.askOnClose = false;
+    settings.closeExits = true;
     settings.token = kToken;
     settings.devices[kDevice] = L"iPhone";
     settings.devices[kOtherDevice] = L"Android phone";
     CHECK(settings.Save(kTestSettingsKey));
     const Settings loaded = Settings::Load(kTestSettingsKey);
     CHECK(loaded.port == 9000 && !loaded.stableLink && !loaded.approveNewDevices && !loaded.allowPower &&
-          !loaded.notifyConnections && loaded.token == kToken && loaded.devices == settings.devices);
+          !loaded.notifyConnections && !loaded.askOnClose && loaded.closeExits && loaded.token == kToken &&
+          loaded.devices == settings.devices);
 
     // A forgotten device is gone after saving.
     settings.devices.erase(kOtherDevice);

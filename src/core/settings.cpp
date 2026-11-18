@@ -50,6 +50,8 @@ Settings Settings::Load(const wchar_t* keyPath) {
     if (ReadDword(key, L"ApproveNewDevices", value)) settings.approveNewDevices = value != 0;
     if (ReadDword(key, L"AllowPower", value)) settings.allowPower = value != 0;
     if (ReadDword(key, L"NotifyConnections", value)) settings.notifyConnections = value != 0;
+    if (ReadDword(key, L"AskOnClose", value)) settings.askOnClose = value != 0;
+    if (ReadDword(key, L"CloseExits", value)) settings.closeExits = value != 0;
     std::wstring token;
     if (ReadString(key, L"Token", token) && IsValidToken(ToUtf8(token))) settings.token = ToUtf8(token);
 
@@ -77,7 +79,9 @@ bool Settings::Save(const wchar_t* keyPath) const {
     bool saved = WriteDword(key, L"Port", static_cast<DWORD>(port)) && WriteDword(key, L"StableLink", stableLink ? 1 : 0) &&
                  WriteDword(key, L"ApproveNewDevices", approveNewDevices ? 1 : 0) &&
                  WriteDword(key, L"AllowPower", allowPower ? 1 : 0) &&
-                 WriteDword(key, L"NotifyConnections", notifyConnections ? 1 : 0) && WriteString(key, L"Token", FromUtf8(token));
+                 WriteDword(key, L"NotifyConnections", notifyConnections ? 1 : 0) &&
+                 WriteDword(key, L"AskOnClose", askOnClose ? 1 : 0) && WriteDword(key, L"CloseExits", closeExits ? 1 : 0) &&
+                 WriteString(key, L"Token", FromUtf8(token));
     // The device list is written whole: a forgotten device must disappear.
     RegDeleteTreeW(key, L"Devices");
     HKEY list;

@@ -23,6 +23,7 @@ enum ControlId {
     kPowerToggle,
     kForgetButton,
     kNotifyToggle,
+    kAskCloseToggle,
     kAutostartToggle,
     kCancel = IDCANCEL,
     kSave = IDOK,
@@ -147,7 +148,9 @@ void Layout(State& state) {
 
     text(padding, y, width - 2 * padding, scale(24), L"General", TextStyle::Caption);
     y += scale(24);
-    labelRow(y, L"Notify when a device connects", kNotifyToggle, scale(44), scale(20));
+    labelRow(y, L"Notify when a phone connects", kNotifyToggle, scale(44), scale(20));
+    y += row;
+    labelRow(y, L"Ask what to do when closing the window", kAskCloseToggle, scale(44), scale(20));
     y += row;
     labelRow(y, L"Start with Windows", kAutostartToggle, scale(44), scale(20));
     y += row + scale(12);
@@ -243,6 +246,7 @@ void DrawControl(State& state, const DRAWITEMSTRUCT& item) {
         case kPowerToggle: DrawToggle(state, item, state.settings.allowPower); break;
         case kStableToggle: DrawToggle(state, item, state.settings.stableLink); break;
         case kNotifyToggle: DrawToggle(state, item, state.settings.notifyConnections); break;
+        case kAskCloseToggle: DrawToggle(state, item, state.settings.askOnClose); break;
         case kAutostartToggle: DrawToggle(state, item, state.autostart); break;
         case kSave: DrawButton(item, state.theme, fonts, ButtonStyle::Primary, nullptr, L"Save", radius); break;
         case kCancel: DrawButton(item, state.theme, fonts, ButtonStyle::Standard, nullptr, L"Cancel", radius); break;
@@ -307,6 +311,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 case kPowerToggle: toggle(state->settings.allowPower); break;
                 case kStableToggle: toggle(state->settings.stableLink); break;
                 case kNotifyToggle: toggle(state->settings.notifyConnections); break;
+                case kAskCloseToggle: toggle(state->settings.askOnClose); break;
                 case kAutostartToggle: toggle(state->autostart); break;
                 case kPortEdit:
                     if (HIWORD(wParam) == EN_SETFOCUS || HIWORD(wParam) == EN_KILLFOCUS) {
@@ -404,6 +409,7 @@ void ShowSettingsDialog(HINSTANCE instance, HWND owner, const Settings& current,
     SendMessageW(port, EM_LIMITTEXT, 5, 0);
     add(kStableToggle);
     add(kNotifyToggle);
+    add(kAskCloseToggle);
     add(kAutostartToggle);
     add(kCancel);
     add(kSave);

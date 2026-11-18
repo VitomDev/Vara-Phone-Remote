@@ -26,6 +26,10 @@ struct Settings {
     // Phones may lock, sleep, restart and shut down the PC.
     bool allowPower = true;
     bool notifyConnections = true;
+    // Closing the window asks whether to keep Vara running or exit it.
+    // Without asking, `closeExits` is the remembered answer.
+    bool askOnClose = true;
+    bool closeExits = false;
     // The secret part of the phone's link. It stays the same so the page can
     // live on the phone's home screen; "New link" replaces it.
     std::string token;

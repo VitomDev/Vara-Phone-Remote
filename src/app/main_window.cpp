@@ -168,7 +168,9 @@ void MainWindow::Hide() {
 bool MainWindow::PreTranslate(MSG& message) {
     if (!window_ || !IsWindowVisible(window_) || (message.hwnd != window_ && !IsChild(window_, message.hwnd))) return false;
     if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE) {
-        SendMessageW(window_, WM_CLOSE, 0, 0);
+        // Esc only puts the window away; Vara keeps running.
+        Hide();
+        if (onClosed) onClosed();
         return true;
     }
     return IsDialogMessageW(window_, &message) != FALSE;
@@ -282,8 +284,12 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             if (wParam == kRefreshTimer) Refresh();
             return 0;
         case WM_CLOSE:
-            Hide();
-            if (onClosed) onClosed();
+            if (onCloseRequested) {
+                onCloseRequested();
+            } else {
+                Hide();
+                if (onClosed) onClosed();
+            }
             return 0;
     }
     return DefWindowProcW(window_, message, wParam, lParam);

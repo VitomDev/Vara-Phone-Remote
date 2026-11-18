@@ -186,6 +186,7 @@ bool TrayApp::Initialize(HINSTANCE instance, bool startedInBackground) {
         }
     };
     mainWindow_.onSettings = [this] { OpenSettings(); };
+    mainWindow_.onCloseRequested = [this] { OnCloseRequested(); };
     mainWindow_.onClosed = [this] { OnWindowClosed(); };
     if (!mainWindow_.Create(instance)) return false;
 
@@ -507,6 +508,48 @@ void TrayApp::OnWindowClosed() {
     Notify(L"Vara stays ready in the notification area. Exit it from the icon's menu.");
 }
 
+void TrayApp::OnCloseRequested() {
+    bool exit = settings_.closeExits;
+    if (settings_.askOnClose) {
+        constexpr int kKeepRunning = 100;
+        constexpr int kExit = 101;
+        const TASKDIALOG_BUTTON buttons[] = {
+            {kKeepRunning, L"Keep running in the background\nPhones can still connect. Open Vara again from the notification area."},
+            {kExit, L"Exit Vara\nPhones disconnect until you open Vara again."},
+        };
+        TASKDIALOGCONFIG dialog{sizeof(dialog)};
+        dialog.hwndParent = mainWindow_.window();
+        dialog.hInstance = instance_;
+        dialog.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+        dialog.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+        dialog.pszWindowTitle = L"Vara Phone Remote";
+        dialog.pszMainIcon = MAKEINTRESOURCEW(IDI_VARA);
+        dialog.pszMainInstruction = L"Close the window or exit Vara?";
+        dialog.cButtons = static_cast<UINT>(std::size(buttons));
+        dialog.pButtons = buttons;
+        dialog.nDefaultButton = kKeepRunning;
+        dialog.pszVerificationText = L"Don't ask again (change it in Settings)";
+        int chosen = 0;
+        BOOL remember = FALSE;
+        if (FAILED(TaskDialogIndirect(&dialog, &chosen, nullptr, &remember)) || (chosen != kKeepRunning && chosen != kExit)) {
+            return;  // Cancel: the window stays open.
+        }
+        exit = chosen == kExit;
+        if (remember) {
+            settings_.askOnClose = false;
+            settings_.closeExits = exit;
+            settings_.Save();
+        }
+    }
+    if (exit) {
+        // Not from inside the window's own message: the tray window ends it all.
+        PostMessageW(window_, WM_CLOSE, 0, 0);
+        return;
+    }
+    mainWindow_.Hide();
+    OnWindowClosed();
+}
+
 void TrayApp::CopyLink() {
     if (state_ != ServerState::Running) return;
     if (!CopyToClipboard(window_, server_.Url())) Notify(L"Couldn't access the clipboard. Try again.");
@@ -536,6 +579,7 @@ bool TrayApp::ApplySettings(const Settings& settings, bool autostart, std::wstri
     settings_.approveNewDevices = settings.approveNewDevices;
     settings_.allowPower = settings.allowPower;
     settings_.notifyConnections = settings.notifyConnections;
+    settings_.askOnClose = settings.askOnClose;
     if (!settings_.Save()) {
         error = L"Could not save the settings.";
         return false;
