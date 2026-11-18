@@ -1,0 +1,11 @@
+#pragma once
+
+#include <string>
+
+namespace vara {
+
+// The page the phone opens from the QR code: one self-contained HTML file
+// (styles and script inline), nothing loaded from the internet.
+const std::string& PageHtml();
+
+}  // namespace vara

@@ -1,0 +1,15 @@
+{
+  "appId": "{590F3185-C793-4823-9022-23703B2C5139}",
+  "name": "Vara Phone Remote",
+  "category": "Tools",
+  "icon": "assets/vara.png",
+  "screenshots": [
+    "assets/screenshots/screenshot-1.png"
+  ],
+  "installer": "VaraSetup.exe",
+  "exe": "Vara.exe",
+  "settings": [
+    "%LOCALAPPDATA%\\Vara Phone Remote",
+    "HKCU\\Software\\Vara Phone Remote"
+  ]
+}
