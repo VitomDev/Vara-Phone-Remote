@@ -8,7 +8,7 @@
 ;
 ; Built by build.ps1, which passes /DBuildDir=<folder with Vara.exe>.
 
-#define AppVersion "0.1.1"
+#define AppVersion "0.1.2"
 #define AppName "Vara Phone Remote"
 #define RunKey "Software\Microsoft\Windows\CurrentVersion\Run"
 #define StartupApprovedKey "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
@@ -47,6 +47,10 @@ WizardStyle=modern
 LicenseFile=..\LICENSE
 ; Vara is closed by the code below, through its own window.
 CloseApplications=no
+
+[Messages]
+; Shown above the license on the wizard's license page.
+LicenseLabel3=Vara is free and open source. If you paid for it, you were scammed: the official download is only at github.com/VitomDev. Please read the license below and accept it to continue.
 
 [Files]
 Source: "{#BuildDir}\Vara.exe"; DestDir: "{app}"; Flags: ignoreversion
