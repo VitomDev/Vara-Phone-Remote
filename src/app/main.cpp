@@ -21,7 +21,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int) {
     // One instance per user session. A second launch opens the running one's
     // window.
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\VaraPhoneRemote.SingleInstance");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+    // Access denied: the running one is elevated and its mutex can't be opened.
+    if (const DWORD error = GetLastError(); error == ERROR_ALREADY_EXISTS || (!mutex && error == ERROR_ACCESS_DENIED)) {
         if (HWND running = FindWindowW(vara::kTrayWindowClass, nullptr); running && !startedInBackground) {
             AllowSetForegroundWindow(ASFW_ANY);
             PostMessageW(running, vara::WM_APP_SHOW_WINDOW, 0, 0);
