@@ -8,7 +8,7 @@
 ;
 ; Built by build.ps1, which passes /DBuildDir=<folder with Vara.exe>.
 
-#define AppVersion "0.1.2"
+#define AppVersion "0.2.0"
 #define AppName "Vara Phone Remote"
 #define RunKey "Software\Microsoft\Windows\CurrentVersion\Run"
 #define StartupApprovedKey "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
