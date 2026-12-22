@@ -1038,6 +1038,24 @@ TEST(ServerStopsAskingAfterANo) {
     CHECK(firstWord(kDevice) == "{\"t\":\"hello");
 }
 
+TEST(ServerRefusesTheOthersWaitingAtTheSameAddress) {
+    TestServer test(18790, {kThirdDevice});
+    WsClient asked, waiting, known;
+    CHECK(asked.Open(test.port(), test.ws(kDevice), test.origin()));
+    CHECK(asked.Next().payload.starts_with("{\"t\":\"wait\""));
+    CHECK(waiting.Open(test.port(), test.ws(kOtherDevice), test.origin()));
+    CHECK(waiting.Next().payload.starts_with("{\"t\":\"wait\""));
+    CHECK(known.Open(test.port(), test.ws(kThirdDevice), test.origin()));
+    CHECK(known.Next().payload.starts_with("{\"t\":\"hello\""));
+    test.server.AnswerApproval(*test.server.PendingApproval(), false);
+    CHECK(asked.Next().payload == "{\"t\":\"denied\"}");
+    CHECK(waiting.Next().payload == "{\"t\":\"denied\"}");
+    CHECK(!test.server.PendingApproval());
+    // One already allowed stays.
+    known.SendFrame(websocket::kPing, "x");
+    CHECK(known.Next().opcode == websocket::kPong);
+}
+
 TEST(ServerLetsKnownPhonesIn) {
     TestServer test(18790, {kDevice});
     WsClient known;

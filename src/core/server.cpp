@@ -277,9 +277,12 @@ void Server::AnswerApproval(const Device& device, bool allow) {
             refuse(refusedDevices_[device.deviceId]);
             refuse(refusedAddresses_[device.address]);
         }
-        // Every connection of that phone (a reloaded page may have two).
+        // Every connection of that phone (a reloaded page may have two), and
+        // after a "No" the others waiting at its address: it could open many
+        // and hope for one "Yes".
         for (const auto& client : clients_) {
-            if (client->info.deviceId != device.deviceId || client->info.approved) continue;
+            const bool same = client->info.deviceId == device.deviceId || (!allow && client->info.address == device.address);
+            if (!same || client->info.approved || client->denied) continue;
             if (allow) {
                 client->info.approved = true;
             } else {

@@ -117,8 +117,8 @@ public:
     // The answer is for the phone, not for its connection: it counts even if
     // the phone reconnected, or left, meanwhile. Allowed phones are remembered
     // (by their page's id) until ForgetDevices. A refused one, or another page
-    // from its address, is refused without asking for a while: 30 s, then
-    // twice as long each time.
+    // from its address, even one already waiting, is refused without asking
+    // for a while: 30 s, then twice as long each time.
     void AnswerApproval(const Device& device, bool allow);
     void ForgetDevices();
     void SetRequireApproval(bool require);
