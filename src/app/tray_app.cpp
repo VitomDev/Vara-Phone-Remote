@@ -103,9 +103,21 @@ HICON CreateLiveIcon(HICON base, int size) {
     return result;
 }
 
-bool CopyToClipboard(HWND owner, const std::wstring& text) {
+// Keeps what is on the clipboard now out of its history (Win+V), the copy
+// synced to other devices, and clipboard managers that respect it.
+void ExcludeFromClipboardHistory() {
+    for (const wchar_t* name : {L"ExcludeClipboardContentFromMonitorProcessing", L"CanIncludeInClipboardHistory",
+                                L"CanUploadToCloudClipboard"}) {
+        HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DWORD));  // 0: no
+        if (memory && !SetClipboardData(RegisterClipboardFormatW(name), memory)) GlobalFree(memory);
+    }
+}
+
+// For the link: whoever has it can ask to control this PC.
+bool CopySecretToClipboard(HWND owner, const std::wstring& text) {
     if (!OpenClipboard(owner)) return false;
     EmptyClipboard();
+    ExcludeFromClipboardHistory();
     const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
     bool done = false;
     if (HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
@@ -635,7 +647,7 @@ void TrayApp::OnCloseRequested() {
 
 void TrayApp::CopyLink() {
     if (state_ != ServerState::Running) return;
-    if (!CopyToClipboard(window_, server_.Url())) Notify(L"Couldn't access the clipboard. Try again.");
+    if (!CopySecretToClipboard(window_, server_.Url())) Notify(L"Couldn't access the clipboard. Try again.");
 }
 
 void TrayApp::OpenSettings() {
