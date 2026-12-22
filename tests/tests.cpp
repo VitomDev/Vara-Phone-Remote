@@ -1,6 +1,9 @@
 // Vara's automated tests: a minimal runner without dependencies.
 //
-//   VaraTests.exe
+//   VaraTests.exe [--no-devices]
+//
+// --no-devices leaves out the tests that move the mouse, type, use the real
+// network or the Start with Windows key, to run them while using the PC.
 //
 // The server tests run a real server on 127.0.0.1 and talk to it over
 // sockets, as a browser would; the TLS test makes a certificate in a
@@ -26,6 +29,7 @@
 #include <objbase.h>
 #include <winhttp.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -36,6 +40,7 @@
 #include <string>
 #include <set>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace vara;
@@ -72,6 +77,9 @@ struct Skip {
     do {                                                                                                               \
         if (!(expression)) throw Failure{std::string(__FILE__) + ":" + std::to_string(__LINE__) + ": " + #expression}; \
     } while (false)
+
+constexpr const char* kDeviceTests[] = {"InjectsInputIntoAWindow", "MovesTheCursor", "AnswersMdnsQueriesOnTheNetwork",
+                                        "TogglesAutostart"};
 
 constexpr wchar_t kTestSettingsKey[] = L"Software\\Vara Phone Remote Tests";
 constexpr wchar_t kTestRunValue[] = L"Vara Phone Remote Tests";
@@ -753,6 +761,100 @@ TEST(MovesTheCursor) {
     CHECK(std::abs(moved.y - centered.y) <= 1);
 }
 
+// Takes the place of SendInput: it notes the events and moves its own cursor.
+struct FakeInput {
+    POINT cursor{};
+    UINT accepts = 1000;  // events taken from each call
+    std::string log;      // "L+" left down, "L-" left up, "17+" key 17 down...
+
+    InputBackend Backend() {
+        return {[this](const std::vector<INPUT>& inputs) {
+                    UINT taken = 0;
+                    for (const INPUT& input : inputs) {
+                        if (taken == accepts) break;
+                        ++taken;
+                        if (input.type == INPUT_KEYBOARD) {
+                            log += std::to_string(input.ki.wVk) + (input.ki.dwFlags & KEYEVENTF_KEYUP ? "- " : "+ ");
+                        } else if (input.mi.dwFlags & MOUSEEVENTF_MOVE) {
+                            const auto pixel = [](LONG value, int origin, int size) {
+                                return origin + static_cast<LONG>(std::lround(value * (size - 1) / 65535.0));
+                            };
+                            cursor = {pixel(input.mi.dx, GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN)),
+                                      pixel(input.mi.dy, GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN))};
+                        } else {
+                            log += input.mi.dwFlags == MOUSEEVENTF_LEFTDOWN ? "L+ " : input.mi.dwFlags == MOUSEEVENTF_LEFTUP ? "L- " : "? ";
+                        }
+                    }
+                    return taken;
+                },
+                [this] { return cursor; }};
+    }
+    std::string Take() { return std::exchange(log, {}); }
+};
+
+TEST(TouchpadGoesOnFromWhereThePhonePointed) {
+    FakeInput fake;
+    fake.cursor = {100, 100};
+    InputInjector input(fake.Backend());
+    input.MoveBy(5, 5);
+    CHECK(fake.cursor.x == 105 && fake.cursor.y == 105);
+    input.PointTo(400, 300);
+    input.MoveBy(1, 0);
+    CHECK(fake.cursor.x == 401 && fake.cursor.y == 300);
+    // And fractions still add up.
+    for (int i = 0; i < 10; ++i) input.MoveBy(0.5, 0);
+    CHECK(fake.cursor.x == 406 && fake.cursor.y == 300);
+}
+
+TEST(RetriesReleasesWindowsDidNotTake) {
+    FakeInput fake;
+    InputInjector input(fake.Backend());
+    input.Button(MouseButton::Left, 'd');
+    input.Key("alt", 'd');
+    CHECK(fake.Take() == "L+ 18+ ");
+    fake.accepts = 0;  // the lock screen is up
+    input.ReleaseAll();
+    input.RetryReleases();
+    fake.accepts = 1000;
+    input.RetryReleases();
+    CHECK(fake.Take() == "L- 18- ");
+    input.RetryReleases();
+    CHECK(fake.Take().empty());
+
+    // A key that never went down isn't let go later either.
+    fake.accepts = 0;
+    input.Key("win", 'p');
+    input.Button(MouseButton::Left, 'p');
+    fake.accepts = 1000;
+    input.RetryReleases();
+    CHECK(fake.Take().empty());
+
+    // Only the first event of a click got through.
+    fake.accepts = 1;
+    input.Button(MouseButton::Left, 'p');
+    CHECK(fake.Take() == "L+ ");
+    input.RetryReleases();
+    CHECK(fake.Take() == "L- ");
+}
+
+TEST(APhoneOnlyLetsGoOfWhatItHolds) {
+    FakeInput fake;
+    InputInjector input(fake.Backend());
+    input.Button(MouseButton::Left, 'd', 1);
+    input.Key("ctrl", 'd', 1);
+    input.Key("ctrl+shift", 'd', 2);
+    fake.Take();
+    input.Button(MouseButton::Left, 'p', 2);  // 1 is dragging
+    input.Button(MouseButton::Left, 'u', 2);
+    CHECK(fake.Take().empty());
+    input.ReleaseAll(2);
+    CHECK(fake.Take() == "16- ");
+    input.ReleaseAll(1);
+    CHECK(fake.Take() == "L- 17- ");
+    input.ReleaseAll(1);
+    CHECK(fake.Take().empty());
+}
+
 // --- Server -------------------------------------------------------------------------
 
 TEST(ServerServesThePage) {
@@ -1053,7 +1155,8 @@ TEST(RenewsACertificateWithoutItsKey) {
 
 // --- Runner -----------------------------------------------------------------------------
 
-int wmain() {
+int wmain(int argc, wchar_t** argv) {
+    const bool noDevices = argc > 1 && std::wstring_view(argv[1]) == L"--no-devices";
     SetConsoleOutputCP(CP_UTF8);
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     WSADATA data;
@@ -1062,6 +1165,10 @@ int wmain() {
     int passed = 0, failed = 0, skipped = 0;
     for (const auto& test : Tests()) {
         try {
+            if (noDevices && std::any_of(std::begin(kDeviceTests), std::end(kDeviceTests),
+                                         [&](const char* name) { return std::strcmp(name, test.name) == 0; })) {
+                throw Skip{"--no-devices"};
+            }
             test.run();
             ++passed;
             std::cout << "PASS " << test.name << "\n";

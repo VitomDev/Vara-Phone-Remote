@@ -85,6 +85,15 @@ DWORD ButtonFlag(MouseButton button, bool down) {
     return 0;
 }
 
+// The button an event lets go of, if it does.
+std::optional<MouseButton> ReleasedButton(const INPUT& input) {
+    if (input.type != INPUT_MOUSE) return std::nullopt;
+    for (const MouseButton button : {MouseButton::Left, MouseButton::Right, MouseButton::Middle}) {
+        if (input.mi.dwFlags == ButtonFlag(button, false)) return button;
+    }
+    return std::nullopt;
+}
+
 // The pixel nearest to `point` that lies on a monitor.
 RECT MonitorRect(POINT point) {
     MONITORINFO info{sizeof(info)};
@@ -138,11 +147,19 @@ POINT PointOnMonitor(const RECT& monitor, double x, double y) {
 
 RECT MonitorRectAt(POINT point) { return MonitorRect(point); }
 
-POINT InputInjector::Cursor() const {
-    POINT cursor{};
-    GetCursorPos(&cursor);
-    return cursor;
+InputBackend WindowsInput() {
+    return {[](const std::vector<INPUT>& inputs) {
+                std::vector<INPUT> events = inputs;  // SendInput takes them as writable
+                return SendInput(static_cast<UINT>(events.size()), events.data(), sizeof(INPUT));
+            },
+            [] {
+                POINT cursor{};
+                GetCursorPos(&cursor);
+                return cursor;
+            }};
 }
+
+POINT InputInjector::Cursor() const { return backend_.cursor(); }
 
 void InputInjector::MoveBy(double dx, double dy) {
     const POINT cursor = Cursor();
@@ -184,6 +201,12 @@ void InputInjector::MoveTo(int x, int y) {
     }
 }
 
+void InputInjector::PointTo(int x, int y) {
+    x_ = x;
+    y_ = y;
+    MoveTo(x, y);
+}
+
 void InputInjector::Center() {
     const RECT bounds = MonitorRect(Cursor());
     x_ = (bounds.left + bounds.right) / 2;
@@ -191,18 +214,28 @@ void InputInjector::Center() {
     MoveTo(static_cast<int>(x_), static_cast<int>(y_));
 }
 
-void InputInjector::Button(MouseButton button, char state) {
+void InputInjector::Button(MouseButton button, char state, uint32_t phone) {
+    RetryReleases();
+    std::set<uint32_t>& holders = buttons_[button];
+    const bool mine = holders.contains(phone);
+    if (holders.size() > (mine ? 1u : 0u)) {
+        // Another phone holds it (dragging, say): pressing it again would end
+        // that, so only note who holds it.
+        if (state == 'd') holders.insert(phone);
+        if (state == 'u') holders.erase(phone);
+        return;
+    }
     std::vector<INPUT> inputs;
     if (state == 'd' || state == 'p') {
         // A second "down" without an "up" would confuse the target program.
-        if (buttons_.contains(button)) inputs.push_back(MouseInput(ButtonFlag(button, false)));
+        if (mine) inputs.push_back(MouseInput(ButtonFlag(button, false)));
         inputs.push_back(MouseInput(ButtonFlag(button, true)));
-        buttons_.insert(button);
+        holders.insert(phone);
     }
     if (state == 'u' || state == 'p') {
-        if (!buttons_.contains(button)) return;
+        if (!holders.contains(phone)) return;
         inputs.push_back(MouseInput(ButtonFlag(button, false)));
-        buttons_.erase(button);
+        holders.erase(phone);
     }
     Send(inputs);
 }
@@ -222,23 +255,25 @@ void InputInjector::Wheel(double vertical, double horizontal) {
     Send(inputs);
 }
 
-bool InputInjector::Key(std::string_view combo, char state) {
+bool InputInjector::Key(std::string_view combo, char state, uint32_t phone) {
     const auto keys = ParseKeyCombo(combo);
     if (!keys) return false;
+    RetryReleases();
     std::vector<INPUT> inputs;
     if (state == 'd' || state == 'p') {
         for (const WORD key : *keys) {
             inputs.push_back(KeyInput(key, true));
-            keys_.insert(key);
+            keys_[key].insert(phone);
         }
     }
     if (state == 'u' || state == 'p') {
         for (auto it = keys->rbegin(); it != keys->rend(); ++it) {
-            const auto held = keys_.find(*it);
-            if (held == keys_.end()) continue;
-            keys_.erase(held);
+            std::multiset<uint32_t>& holders = keys_[*it];
+            const auto held = holders.find(phone);
+            if (held == holders.end()) continue;
+            holders.erase(held);
             // Another held combination may still need this modifier.
-            if (!keys_.contains(*it)) inputs.push_back(KeyInput(*it, false));
+            if (holders.empty()) inputs.push_back(KeyInput(*it, false));
         }
     }
     Send(inputs);
@@ -246,6 +281,7 @@ bool InputInjector::Key(std::string_view combo, char state) {
 }
 
 void InputInjector::Type(std::wstring_view text) {
+    RetryReleases();
     std::vector<INPUT> inputs;
     for (size_t i = 0; i < text.size(); ++i) {
         const wchar_t c = text[i];
@@ -270,19 +306,68 @@ void InputInjector::Type(std::wstring_view text) {
     Send(inputs);
 }
 
-void InputInjector::ReleaseAll() {
+void InputInjector::ReleaseAll(uint32_t phone) {
     std::vector<INPUT> inputs;
-    for (const MouseButton button : buttons_) inputs.push_back(MouseInput(ButtonFlag(button, false)));
+    for (auto& [button, holders] : buttons_) {
+        if (holders.erase(phone) > 0 && holders.empty()) inputs.push_back(MouseInput(ButtonFlag(button, false)));
+    }
+    for (auto& [key, holders] : keys_) {
+        if (holders.erase(phone) > 0 && holders.empty()) inputs.push_back(KeyInput(key, false));
+    }
+    Send(inputs);
+}
+
+void InputInjector::ReleaseAll() {
+    RetryReleases();
+    std::vector<INPUT> inputs;
+    for (const auto& [button, holders] : buttons_) {
+        if (!holders.empty()) inputs.push_back(MouseInput(ButtonFlag(button, false)));
+    }
+    for (const auto& [key, holders] : keys_) {
+        if (!holders.empty()) inputs.push_back(KeyInput(key, false));
+    }
     buttons_.clear();
-    std::set<WORD> keys(keys_.begin(), keys_.end());
-    for (const WORD key : keys) inputs.push_back(KeyInput(key, false));
     keys_.clear();
     Send(inputs);
 }
 
-void InputInjector::Send(std::vector<INPUT>& inputs) {
+void InputInjector::RetryReleases() {
+    if (lateButtons_.empty() && lateKeys_.empty()) return;
+    std::vector<INPUT> inputs;
+    for (const MouseButton button : lateButtons_) {
+        // Pressed again since: its own release comes later.
+        if (buttons_[button].empty()) inputs.push_back(MouseInput(ButtonFlag(button, false)));
+    }
+    for (const WORD key : lateKeys_) {
+        if (keys_[key].empty()) inputs.push_back(KeyInput(key, false));
+    }
+    lateButtons_.clear();
+    lateKeys_.clear();
+    Send(inputs);
+}
+
+void InputInjector::Send(const std::vector<INPUT>& inputs) {
     if (inputs.empty()) return;
-    SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
+    // Windows takes none, or only the first ones, while the lock screen or a
+    // UAC prompt is up. A release it didn't take must not leave the key down.
+    std::set<MouseButton> untakenButtons;  // pressed and not taken either
+    std::set<WORD> untakenKeys;
+    for (size_t i = backend_.send(inputs); i < inputs.size(); ++i) {
+        const INPUT& input = inputs[i];
+        if (const auto button = ReleasedButton(input)) {
+            if (untakenButtons.erase(*button) == 0) lateButtons_.insert(*button);
+        } else if (input.type == INPUT_KEYBOARD && input.ki.wVk != 0) {
+            if (!(input.ki.dwFlags & KEYEVENTF_KEYUP)) {
+                untakenKeys.insert(input.ki.wVk);
+            } else if (untakenKeys.erase(input.ki.wVk) == 0) {
+                lateKeys_.insert(input.ki.wVk);
+            }
+        } else if (input.type == INPUT_MOUSE) {
+            for (const MouseButton pressed : {MouseButton::Left, MouseButton::Right, MouseButton::Middle}) {
+                if (input.mi.dwFlags == ButtonFlag(pressed, true)) untakenButtons.insert(pressed);
+            }
+        }
+    }
 }
 
 }  // namespace vara

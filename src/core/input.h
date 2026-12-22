@@ -7,6 +7,9 @@
 
 #include <windows.h>
 
+#include <cstdint>
+#include <functional>
+#include <map>
 #include <optional>
 #include <set>
 #include <string_view>
@@ -30,9 +33,19 @@ RECT MonitorRectAt(POINT point);
 
 enum class MouseButton { Left, Right, Middle };
 
+// Where the input goes and where the cursor is: Windows, or a stand-in for
+// the tests. `send` returns how many of the events were taken, as SendInput.
+struct InputBackend {
+    std::function<UINT(const std::vector<INPUT>&)> send;
+    std::function<POINT()> cursor;
+};
+InputBackend WindowsInput();
+
+// Several phones may be connected: each holds its own buttons and keys
+// (`phone` tells them apart), and one is only let go when nobody holds it.
 class InputInjector {
 public:
-    InputInjector() = default;
+    explicit InputInjector(InputBackend backend = WindowsInput()) : backend_(std::move(backend)) {}
     ~InputInjector() { ReleaseAll(); }
     InputInjector(const InputInjector&) = delete;
     InputInjector& operator=(const InputInjector&) = delete;
@@ -42,33 +55,44 @@ public:
     // picked up rather than undone.
     void MoveBy(double dx, double dy);
     void MoveTo(int x, int y);
+    // The same for a target that doesn't come from MoveBy, which then goes on
+    // from there.
+    void PointTo(int x, int y);
     // The middle of the monitor the cursor is on.
     void Center();
     POINT Cursor() const;
 
-    void Button(MouseButton button, char state);  // 'd', 'u' or 'p'
+    void Button(MouseButton button, char state, uint32_t phone = 0);  // 'd', 'u' or 'p'
     // In wheel notches; fractions add up across calls.
     void Wheel(double vertical, double horizontal);
     // A key combination, pressed ('p') or held down ('d') and released ('u').
-    bool Key(std::string_view combo, char state);
+    bool Key(std::string_view combo, char state, uint32_t phone = 0);
     // Types text as Unicode characters; line breaks become Enter, tabs Tab.
     void Type(std::wstring_view text);
 
-    // Lets go of everything still held down (buttons and keys), for a phone
-    // that disconnects while holding something.
+    // Lets go of everything a phone still holds down (buttons and keys), when
+    // it disconnects or goes quiet while holding something.
+    void ReleaseAll(uint32_t phone);
+    // The same for every phone.
     void ReleaseAll();
+    // Tries again the releases Windows didn't take (the lock screen or a UAC
+    // prompt was up). Call about once a second.
+    void RetryReleases();
 
 private:
-    void Send(std::vector<INPUT>& inputs);
+    void Send(const std::vector<INPUT>& inputs);
 
+    InputBackend backend_;
     double x_ = 0;
     double y_ = 0;
     POINT last_{};
     bool hasLast_ = false;
     double wheelV_ = 0;
     double wheelH_ = 0;
-    std::set<MouseButton> buttons_;
-    std::multiset<WORD> keys_;
+    std::map<MouseButton, std::set<uint32_t>> buttons_;    // the phones holding each
+    std::map<WORD, std::multiset<uint32_t>> keys_;         // once per combination held
+    std::set<MouseButton> lateButtons_;                    // still to be let go
+    std::set<WORD> lateKeys_;
 };
 
 }  // namespace vara
