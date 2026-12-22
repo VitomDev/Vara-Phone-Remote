@@ -131,6 +131,51 @@ MouseButton ButtonFromName(const std::string& name) {
     return MouseButton::Left;
 }
 
+// Asks whether to allow a phone. The question may show up while the user is
+// typing: for a moment no button works, "Don't allow" is the default, and
+// neither button has a letter that presses it.
+bool AskToAllow(HWND owner, HINSTANCE instance, const std::wstring& question, const std::wstring& details) {
+    constexpr int kAllow = 100;
+    constexpr int kRefuse = 101;
+    constexpr DWORD kDelayMs = 1500;
+    const TASKDIALOG_BUTTON buttons[] = {{kAllow, L"Allow"}, {kRefuse, L"Don't allow"}};
+    bool active = false;
+    TASKDIALOGCONFIG dialog{sizeof(dialog)};
+    dialog.hwndParent = owner;
+    dialog.hInstance = instance;
+    dialog.dwFlags = TDF_CALLBACK_TIMER | TDF_SIZE_TO_CONTENT;
+    dialog.pszWindowTitle = L"Vara Phone Remote";
+    dialog.pszMainIcon = MAKEINTRESOURCEW(IDI_VARA);
+    dialog.pszMainInstruction = question.c_str();
+    dialog.pszContent = details.c_str();
+    dialog.cButtons = static_cast<UINT>(std::size(buttons));
+    dialog.pButtons = buttons;
+    dialog.nDefaultButton = kRefuse;
+    dialog.lpCallbackData = reinterpret_cast<LONG_PTR>(&active);
+    dialog.pfCallback = [](HWND window, UINT notification, WPARAM wParam, LPARAM, LONG_PTR data) -> HRESULT {
+        bool& ready = *reinterpret_cast<bool*>(data);
+        switch (notification) {
+            case TDN_CREATED:
+                SendMessageW(window, TDM_ENABLE_BUTTON, kAllow, FALSE);
+                SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                SetForegroundWindow(window);
+                break;
+            case TDN_TIMER:  // wParam: milliseconds since it opened
+                if (!ready && wParam >= kDelayMs) {
+                    ready = true;
+                    SendMessageW(window, TDM_ENABLE_BUTTON, kAllow, TRUE);
+                }
+                break;
+            case TDN_BUTTON_CLICKED:
+                if (!ready) return S_FALSE;  // stays open
+                break;
+        }
+        return S_OK;
+    };
+    int chosen = 0;
+    return SUCCEEDED(TaskDialogIndirect(&dialog, &chosen, nullptr, nullptr)) && chosen == kAllow;
+}
+
 bool EnableShutdownPrivilege() {
     HANDLE token;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) return false;
@@ -353,19 +398,17 @@ void TrayApp::AskApprovals() {
     if (asking_) return;
     asking_ = true;
     while (const auto device = server_.PendingApproval()) {
-        const std::wstring question = device->name + L" (" + FormatIPv4(device->address) +
-                                      L") wants to control this PC with Vara: move the mouse, type and press keys.\n\n"
-                                      L"Allow it only if it's your phone. Vara remembers your answer.";
+        const std::wstring question = L"Allow " + device->name + L" (" + FormatIPv4(device->address) + L") to control this PC?";
         HWND owner = mainWindow_.IsVisible() ? mainWindow_.window() : nullptr;
-        const int answer = MessageBoxW(owner, question.c_str(), L"Vara Phone Remote · Allow this phone?",
-                                       MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST);
+        const bool allow = AskToAllow(owner, instance_, question,
+                                      L"It could move the mouse, type and press keys with Vara.\n\n"
+                                      L"Allow it only if it's your phone. Vara remembers your answer.");
         if (exiting_) break;
-        const bool allow = answer == IDYES;
         if (allow) {
             settings_.devices[device->deviceId] = device->name;
             settings_.Save();
         }
-        server_.AnswerApproval(device->id, allow);
+        server_.AnswerApproval(*device, allow);
     }
     asking_ = false;
 }

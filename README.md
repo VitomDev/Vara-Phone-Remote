@@ -55,7 +55,7 @@ Uninstalling (Settings → Apps) removes Vara, its settings and its certificate.
 | --- | --- |
 | Connect the phone | Scan the QR code with the camera (same Wi-Fi as the PC) |
 | The "connection isn't private" warning | Only the first time: tap **Advanced** → **Proceed** (Chrome) or **Show Details** → **visit this website** (Safari) |
-| Allow the phone | Choose **Yes** on the PC when Vara asks. Once per phone |
+| Allow the phone | Choose **Allow** on the PC when Vara asks. Once per phone |
 | Point at the screen | **Pointer** tab → **Start pointer** (iPhone asks for motion access: allow it) |
 | Calibrate the pointer | The first time: point at the middle, top, bottom, left and right of the screen, tapping **Next** at each. Again from **Pointer settings** → **Calibrate again** |
 | Click / drag / right click | **A** / hold **A** / **B** |

@@ -350,7 +350,7 @@ function setState(msg) {
     overlay(true, 'Allow this phone on the PC', 'Vara is asking on ' + (pcName || 'the PC') + ' whether this phone may control it. Choose Allow there; you only need to do it once.');
   } else if (msg.t === 'denied') {
     ready = false;
-    overlay(false, 'Not allowed', 'The PC refused this phone. Ask its owner to allow it, then reload this page.');
+    overlay(false, 'Not allowed', 'The PC refused this phone. Ask its owner to allow it, wait a minute and reload this page.');
     if (ws) { try { ws.close(); } catch (e) {} }
     stopped = true;
   }

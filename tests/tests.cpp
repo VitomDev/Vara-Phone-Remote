@@ -908,7 +908,7 @@ TEST(ServerHoldsNewPhonesUntilAllowed) {
     Sleep(150);
     CHECK(test.server.TakeCommands().empty());
 
-    test.server.AnswerApproval(pending.id, true);
+    test.server.AnswerApproval(pending, true);
     CHECK(phone.Next().payload == "{\"t\":\"hello\",\"pc\":\"TEST-PC\",\"power\":true,\"secure\":false}");
     CHECK(!test.server.PendingApproval());
     phone.SendFrame(websocket::kText, "{\"t\":\"k\",\"k\":\"enter\"}");
@@ -931,11 +931,54 @@ TEST(ServerRefusesDeniedPhones) {
     CHECK(phone.Open(test.port(), test.ws(kDevice), test.origin()));
     phone.Next();
     CHECK(WaitFor([&] { return test.server.PendingApproval().has_value(); }));
-    test.server.AnswerApproval(test.server.PendingApproval()->id, false);
+    test.server.AnswerApproval(*test.server.PendingApproval(), false);
     CHECK(phone.Next().payload == "{\"t\":\"denied\"}");
     const auto close = phone.Next();
     CHECK(close.opcode == websocket::kClose);
     CHECK(WaitFor([&] { return test.server.Devices().empty(); }));
+}
+
+TEST(ServerKeepsTheAnswerAfterAReconnect) {
+    TestServer test;
+    Device asked;
+    {
+        WsClient phone;
+        CHECK(phone.Open(test.port(), test.ws(kDevice), test.origin()));
+        CHECK(WaitFor([&] { return test.server.PendingApproval().has_value(); }));
+        asked = *test.server.PendingApproval();
+    }
+    CHECK(WaitFor([&] { return test.server.Devices().empty(); }));
+    WsClient back;
+    CHECK(back.Open(test.port(), test.ws(kDevice), test.origin()));
+    CHECK(back.Next().payload.starts_with("{\"t\":\"wait\""));
+    test.server.AnswerApproval(asked, true);
+    CHECK(back.Next().payload.starts_with("{\"t\":\"hello\""));
+    CHECK(!test.server.PendingApproval());
+}
+
+TEST(ServerStopsAskingAfterANo) {
+    ServerOptions options;
+    options.refusalMs = 300;
+    TestServer test(18790, {kThirdDevice}, "", options);
+    const auto firstWord = [&](const char* device) {
+        WsClient phone;
+        CHECK(phone.Open(test.port(), test.ws(device), test.origin()));
+        return phone.Next().payload.substr(0, 11);
+    };
+    const Device device{0, kDevice, L"iPhone", kLoopback, 0, false};
+    test.server.AnswerApproval(device, false);
+    CHECK(firstWord(kDevice) == "{\"t\":\"denie");
+    CHECK(firstWord(kOtherDevice) == "{\"t\":\"denie");  // the same phone with a new id
+    CHECK(firstWord(kThirdDevice) == "{\"t\":\"hello");  // already allowed
+    CHECK(!test.server.PendingApproval());
+    Sleep(350);
+    CHECK(firstWord(kDevice) == "{\"t\":\"wait\"");
+    // The second time takes twice as long; allowing it ends it.
+    test.server.AnswerApproval(device, false);
+    Sleep(350);
+    CHECK(firstWord(kDevice) == "{\"t\":\"denie");
+    test.server.AnswerApproval(device, true);
+    CHECK(firstWord(kDevice) == "{\"t\":\"hello");
 }
 
 TEST(ServerLetsKnownPhonesIn) {

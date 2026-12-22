@@ -25,6 +25,7 @@ constexpr ULONGLONG kWebSocketSilenceMs = 20'000;
 // A phone that posts its commands polls at least every 3 s.
 constexpr ULONGLONG kPostSilenceMs = 10'000;
 constexpr int kPortsToTry = 10;
+constexpr ULONGLONG kMaxRefusalMs = 10 * 60'000;
 constexpr size_t kMaxIncomingFrame = kMaxCommandBytes;
 // Commands waiting for the app; a phone can't pile up more than this.
 constexpr size_t kMaxQueuedCommands = 2000;
@@ -214,18 +215,30 @@ std::optional<Device> Server::PendingApproval() const {
     return std::nullopt;
 }
 
-void Server::AnswerApproval(uint32_t id, bool allow) {
+void Server::AnswerApproval(const Device& device, bool allow) {
     {
         std::lock_guard lock(mutex_);
-        std::string deviceId;
-        for (const auto& client : clients_) {
-            if (client->info.id == id) deviceId = client->info.deviceId;
+        const ULONGLONG now = GetTickCount64();
+        // Old refusals are forgotten, and with them how many there were.
+        const auto old = [&](const auto& item) { return now > item.second.until + kMaxRefusalMs; };
+        std::erase_if(refusedDevices_, old);
+        std::erase_if(refusedAddresses_, old);
+        if (allow) {
+            options_.approvedDevices.insert(device.deviceId);
+            refusedDevices_.erase(device.deviceId);
+            refusedAddresses_.erase(device.address);
+        } else {
+            const auto refuse = [&](Refusal& refusal) {
+                const ULONGLONG wait = std::min(options_.refusalMs << std::min(refusal.count, 10), kMaxRefusalMs);
+                ++refusal.count;
+                refusal.until = now + wait;
+            };
+            refuse(refusedDevices_[device.deviceId]);
+            refuse(refusedAddresses_[device.address]);
         }
-        if (deviceId.empty()) return;
-        if (allow) options_.approvedDevices.insert(deviceId);
         // Every connection of that phone (a reloaded page may have two).
         for (const auto& client : clients_) {
-            if (client->info.deviceId != deviceId || client->info.approved) continue;
+            if (client->info.deviceId != device.deviceId || client->info.approved) continue;
             if (allow) {
                 client->info.approved = true;
             } else {
@@ -240,6 +253,8 @@ void Server::AnswerApproval(uint32_t id, bool allow) {
 void Server::ForgetDevices() {
     std::lock_guard lock(mutex_);
     options_.approvedDevices.clear();
+    refusedDevices_.clear();
+    refusedAddresses_.clear();
 }
 
 void Server::SetRequireApproval(bool require) {
@@ -317,6 +332,12 @@ std::shared_ptr<Server::Client> Server::AddClient(const RequestHead& request, co
     client->info.address = peer;
     client->info.since = GetTickCount64();
     client->info.approved = !options_.requireApproval || options_.approvedDevices.contains(deviceId);
+    if (!client->info.approved) {
+        const auto device = refusedDevices_.find(deviceId);
+        const auto address = refusedAddresses_.find(peer);
+        client->denied = (device != refusedDevices_.end() && client->info.since < device->second.until) ||
+                         (address != refusedAddresses_.end() && client->info.since < address->second.until);
+    }
     client->webSocket = webSocket;
     client->lastSeen = client->info.since;
     clients_.push_back(client);

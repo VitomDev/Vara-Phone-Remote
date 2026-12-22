@@ -65,6 +65,7 @@ struct ServerOptions {
     ULONGLONG heldSilenceMs = 8'000;
     // From connecting to the end of the first request, TLS included.
     ULONGLONG firstRequestMs = 15'000;
+    ULONGLONG refusalMs = 30'000;  // the first time; see AnswerApproval
 };
 
 // The small HTTPS and WebSocket server the phone talks to: it serves the
@@ -106,8 +107,12 @@ public:
 
     // A phone waiting to be allowed, if any.
     std::optional<Device> PendingApproval() const;
-    // Allowed phones are remembered (by their page's id) until ForgetDevices.
-    void AnswerApproval(uint32_t id, bool allow);
+    // The answer is for the phone, not for its connection: it counts even if
+    // the phone reconnected, or left, meanwhile. Allowed phones are remembered
+    // (by their page's id) until ForgetDevices. A refused one, or another page
+    // from its address, is refused without asking for a while: 30 s, then
+    // twice as long each time.
+    void AnswerApproval(const Device& device, bool allow);
     void ForgetDevices();
     void SetRequireApproval(bool require);
     void SetAllowPower(bool allow);
@@ -157,6 +162,12 @@ private:
     std::map<SOCKET, Peer> connections_;
     std::vector<std::shared_ptr<Client>> clients_;
     std::vector<DeviceCommand> commands_;
+    struct Refusal {
+        int count = 0;
+        ULONGLONG until = 0;  // GetTickCount64
+    };
+    std::map<std::string, Refusal> refusedDevices_;
+    std::map<uint32_t, Refusal> refusedAddresses_;
     uint32_t nextId_ = 1;
 };
 
