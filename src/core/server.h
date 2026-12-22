@@ -36,12 +36,15 @@ struct Device {
     bool approved = false;
 };
 
+struct CommandReply;
+
 // A command from a phone, in the order they arrived. `disconnected` comes
 // last for a phone that went away, so anything it held can be let go.
 struct DeviceCommand {
     uint32_t device = 0;
     Command command;
     bool disconnected = false;
+    std::shared_ptr<CommandReply> reply;  // for Server::Report
 };
 
 struct ServerOptions {
@@ -104,6 +107,10 @@ public:
     // Commands received since the last call. A Commands event is posted when
     // the first one arrives after a call.
     std::vector<DeviceCommand> TakeCommands();
+    // Tells the page how much of a command with a number was done: the UTF-16
+    // units typed, or 1 for a key. It must know what is really on the PC to
+    // delete no more than that. Call for each one taken.
+    void Report(const DeviceCommand& item, size_t done);
 
     // A phone waiting to be allowed, if any.
     std::optional<Device> PendingApproval() const;
@@ -123,7 +130,9 @@ public:
 
 private:
     struct Client;
+    struct Batch;
     class Connection;
+    friend struct CommandReply;
 
     void AcceptLoop();
     void Serve(SOCKET socket, uint32_t peer);
@@ -134,7 +143,12 @@ private:
     // Needs mutex_. Adds a phone; nullptr when there are too many.
     std::shared_ptr<Client> AddClient(const RequestHead& request, const std::string& deviceId, uint32_t peer, bool webSocket);
     void RemoveClient(const std::shared_ptr<Client>& client);
-    void Receive(Client& client, std::string_view json);
+    void Receive(const std::shared_ptr<Client>& client, std::string_view json, const std::shared_ptr<Batch>& batch = nullptr);
+    // Needs mutex_. Whether to run a post: nullptr when it was made for a
+    // server that is gone, or before the last one. `fresh` is false for the
+    // last one again, which only gets its answer.
+    std::shared_ptr<Batch> TakeBatch(const std::string& deviceId, const RequestHead& request, bool& fresh);
+    void SendReply(const CommandReply& reply, size_t done);  // needs mutex_
     // Needs mutex_. Queues letting go of everything the phone holds, through
     // any of its connections.
     void QueueRelease(const std::string& deviceId);
@@ -155,6 +169,7 @@ private:
 
     mutable std::mutex mutex_;
     std::condition_variable idle_;
+    std::condition_variable reported_;
     struct Peer {
         uint32_t address = 0;
         ULONGLONG deadline = 0;  // GetTickCount64
@@ -162,6 +177,9 @@ private:
     std::map<SOCKET, Peer> connections_;
     std::vector<std::shared_ptr<Client>> clients_;
     std::vector<DeviceCommand> commands_;
+    // The last post of each open page, by its phone's and its own id.
+    std::map<std::string, std::shared_ptr<Batch>> batches_;
+    std::string run_;  // tells this start of the server from any other
     struct Refusal {
         int count = 0;
         ULONGLONG until = 0;  // GetTickCount64

@@ -298,11 +298,10 @@ const store = {
   get(k, d) { try { const v = localStorage.getItem('vara.' + k); return v === null ? d : v; } catch (e) { return d; } },
   set(k, v) { try { localStorage.setItem('vara.' + k, String(v)); } catch (e) {} }
 };
+const randomId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
 let deviceId = store.get('device', '');
 if (!/^[0-9a-f]{32}$/.test(deviceId)) {
-  const bytes = new Uint8Array(16);
-  crypto.getRandomValues(bytes);
-  deviceId = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  deviceId = randomId();
   store.set('device', deviceId);
 }
 
@@ -319,6 +318,10 @@ function toast(text) {
 // --- Connection -----------------------------------------------------------
 let ws = null, ready = false, postMode = false, failures = 0, everOpened = false;
 let postQueue = [], postBusy = false, lastPost = 0, pcName = '';
+// The PC runs each post of this page once, even if the browser sends it again
+// by itself. `run` tells Vara on the PC from the one before it restarted.
+const pageId = randomId();
+let postNumber = 0, postAgain = null, run = '';
 
 function overlay(spin, title, text) {
   $('overlay').classList.toggle('on', !!title);
@@ -329,10 +332,11 @@ function overlay(spin, title, text) {
 }
 
 function setState(msg) {
-  if (msg.t === 'ack') { if (msg.n === typeMark) typeWaiting = false; return; }
+  if (msg.t === 'ack') { typedOnPc([[msg.n, msg.c]]); return; }
   if (msg.pc) pcName = msg.pc;
   if (msg.t === 'hello') {
-    const back = !ready;
+    const back = !ready || (run && msg.run !== run);
+    run = msg.run;
     ready = true;
     failures = 0;
     overlay(false, '');
@@ -371,7 +375,7 @@ function connect() {
   } catch (e) { ws = null; onClosed(false); return; }
   ws.onopen = () => { opened = true; everOpened = true; };
   ws.onmessage = (event) => { try { setState(JSON.parse(event.data)); } catch (e) {} };
-  ws.onclose = () => { ws = null; if (typeWaiting) typingUnsure(); onClosed(opened); };
+  ws.onclose = () => { ws = null; typingUnsure(typingSent.keys()); onClosed(opened); };
 }
 
 function onClosed(opened) {
@@ -404,23 +408,35 @@ function postFlush() {
   if (postBusy || stopped) return;
   postBusy = true;
   lastPost = Date.now();
-  // The PC takes 16 KB at a time, and a character is up to 3 bytes.
-  let count = 0, size = 0;
-  while (count < postQueue.length && (!count || size + postQueue[count].json.length < 5000)) size += postQueue[count++].json.length + 1;
-  const batch = postQueue.splice(0, count);
-  const body = batch.map((item) => item.json).join('\n');
-  const settle = () => batch.splice(0).filter((item) => item.done).map((item) => item.done()).length;
-  fetch('/api/in?t=' + encodeURIComponent(token) + '&d=' + deviceId, { method: 'POST', body: body, cache: 'no-store', keepalive: true })
+  let batch = postAgain;
+  postAgain = null;
+  if (!batch) {
+    // The PC takes 16 KB at a time, and a character is up to 3 bytes.
+    let count = 0, size = 0;
+    while (count < postQueue.length && (!count || size + postQueue[count].json.length < 5000)) size += postQueue[count++].json.length + 1;
+    batch = { items: postQueue.splice(0, count), number: ++postNumber };
+  }
+  const body = batch.items.map((item) => item.json).join('\n');
+  const numbers = batch.items.map((item) => item.n).filter((n) => n);
+  fetch('/api/in?t=' + encodeURIComponent(token) + '&d=' + deviceId + '&p=' + pageId + '&n=' + batch.number + '&r=' + run,
+    { method: 'POST', body: body, cache: 'no-store', keepalive: true })
     .then((r) => { if (r.status === 403) throw new Error('link'); return r.json(); })
-    .then((msg) => { postBusy = false; settle(); setState(msg); if (postQueue.length) postFlush(); else syncTyping(); })
+    .then((msg) => {
+      postBusy = false;
+      typedOnPc(msg.done || []);
+      typingUnsure(numbers);  // those without an answer
+      setState(msg);
+      if (postQueue.length) postFlush();
+    })
     .catch((e) => {
       postBusy = false; ready = false;
-      // It may have arrived or not: sending it again could click or type
-      // twice. What was still waiting is stale; only the text is kept, in
-      // its box. The PC is told to let go of everything on the way back.
-      if (settle()) typingUnsure();
+      // It may have arrived or not. What was typed is sent again with the
+      // same number, so the PC doesn't type it twice; clicks and moves are
+      // stale by then. What was still waiting is typed from its box, and the
+      // PC is told to let go of everything on the way back.
+      if (numbers.length) postAgain = { items: batch.items.filter((item) => item.n), number: batch.number };
+      postQueue.forEach((item) => typingSent.delete(item.n));
       postQueue = [];
-      typingBusy = 0;
       if (e && e.message === 'link') {
         stopped = true;
         overlay(false, 'This link has changed', 'Scan the new QR code in Vara on your PC.');
@@ -436,15 +452,13 @@ function send(obj) {
   flushMotion();
   sendRaw(obj);
 }
-// False when it can't be sent now. `done` runs once it has been: with posts,
-// when the PC answers.
-function sendRaw(obj, done) {
+// False when it can't be sent now.
+function sendRaw(obj) {
   if (!ready) return false;
-  const json = obj ? JSON.stringify(obj) : '';
-  if (postMode) { postQueue.push({ json, done }); if (!postBusy) postFlush(); return true; }
+  const json = JSON.stringify(obj);
+  if (postMode) { postQueue.push({ json, n: obj.n }); if (!postBusy) postFlush(); return true; }
   if (!ws || ws.readyState !== 1) return false;
-  if (json) ws.send(json);
-  if (done) done();
+  ws.send(json);
   return true;
 }
 setInterval(() => {
@@ -880,47 +894,78 @@ const chars = (text) => text.replace(/[\uD800-\uDFFF]/gu, '').match(wholeChar) |
 const typeChunk = 500;  // UTF-16 units in one command; the PC takes up to 1000
 let typed = [];         // the characters of the box that are on the PC
 let unsure = 0;         // of those, the first ones that may not have arrived
-let typingBusy = 0;     // commands waiting for the answer to a post
 let typingRound = 0;    // changes when the box is cleared
-let typeMark = 0, typeWaiting = false;  // whether the PC confirmed the last ones
+let typingNumber = 0;
+let typingRefused = false;
+const typingSent = new Map();  // by number, what the PC hasn't answered yet
 
-function sendTyping(obj, change) {
-  const round = typingRound;
-  let waiting = true;
-  typingBusy++;
-  const sent = sendRaw(obj, () => {
-    waiting = false;
-    typingBusy = Math.max(0, typingBusy - 1);
-    if (round === typingRound) change();
-  });
-  if (!sent && waiting) typingBusy--;
-  return sent;
+// `apply` gets how much of it was done, once the PC says so.
+function sendTyping(obj, size, apply) {
+  obj.n = ++typingNumber;
+  typingSent.set(obj.n, { round: typingRound, size, apply });
+  if (sendRaw(obj)) return true;
+  typingSent.delete(obj.n);
+  return false;
 }
-// Makes the PC's text match the box. Without a connection nothing counts as
-// typed: it is sent when the connection is back.
+// Makes the PC's text match the box. Only what the PC says it typed counts as
+// typed; without a connection, it is sent when the connection is back.
 function syncTyping() {
-  if (!ready || typingBusy) return;
+  if (!ready || typingSent.size) return;
   const now = chars(typing.value);
   let same = 0;
   while (same < typed.length && same < now.length && typed[same] === now[same]) same++;
   if (same === typed.length && same === now.length) return;
-  const erase = () => { typed.pop(); unsure = Math.min(unsure, typed.length); };
-  for (let i = typed.length - 1; i >= same; i--) {
-    // Never erase what may not be there: it would delete other text.
-    if (!sendTyping(i >= unsure ? { t: 'k', k: 'back' } : null, erase)) return;
+  // Never erase what may not be there: it would delete other text.
+  const keep = Math.max(same, unsure);
+  for (let i = typed.length; i > keep; i--) {
+    if (!sendTyping({ t: 'k', k: 'back' }, 1, (count) => { if (count) typed.pop(); })) return;
+  }
+  if (keep > same) {
+    if (typingSent.size) return;  // comes back here with the answer
+    typed.length = unsure = same;
   }
   for (let start = same; start < now.length;) {
     let end = start, size = 0;
     while (end < now.length && (end === start || size + now[end].length <= typeChunk)) size += now[end++].length;
     const part = now.slice(start, end);
-    if (!sendTyping({ t: 's', s: part.join('') }, () => { typed.push(...part); })) return;
+    if (!sendTyping({ t: 's', s: part.join('') }, size, (count) => {
+      for (const c of part) {
+        if (count <= 0) break;
+        typed.push(c.slice(0, count));  // a piece of a character doesn't match: it is typed again
+        count -= c.length;
+      }
+    })) return;
     start = end;
   }
-  if (!postMode) { typeWaiting = true; sendRaw({ t: 'h', x: ++typeMark }); }
 }
-// The connection was lost before the PC confirmed the last text.
-function typingUnsure() {
-  typeWaiting = false;
+// The PC's answers: pairs of a number and how much of it was done.
+function typedOnPc(answers) {
+  let any = false;
+  for (const [n, count] of answers) {
+    const sent = typingSent.get(n);
+    if (!sent) continue;
+    any = typingSent.delete(n);
+    if (sent.round === typingRound) sent.apply(count);
+    if (count < sent.size) typingRefused = true;
+  }
+  if (!any || typingSent.size) return;
+  if (!typingRefused) { syncTyping(); return; }
+  // Not again until something changes: the PC may be locked for long.
+  typingRefused = false;
+  toast('The PC didn\'t take the last text');
+}
+// The connection was lost before the PC said whether it typed these.
+function typingUnsure(numbers) {
+  let any = false;
+  for (const n of [...numbers]) {
+    const sent = typingSent.get(n);
+    if (!sent) continue;
+    typingSent.delete(n);
+    if (sent.round !== typingRound) continue;
+    sent.apply(sent.size);
+    any = true;
+  }
+  if (!any) return;
   unsure = typed.length;
   toast('Check the PC: the last text may be missing');
 }

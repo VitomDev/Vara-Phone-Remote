@@ -22,7 +22,7 @@ enum class CommandType {
     Power,   // "p": lock, sleep, screenoff, restart or shutdown
     Laser,   // "l": the on-screen pointer; name off, dot or spot
     Release, // "x": let go of every button and key this phone holds
-    Ping,    // "h": keeps the connection alive; with x, the PC answers it got here
+    Ping,    // "h": keeps the connection alive
 };
 
 struct Command {
@@ -32,6 +32,7 @@ struct Command {
     std::string name;
     char state = 'p';  // 'd' down, 'u' up, 'p' press (down and up)
     std::wstring text;
+    uint32_t number = 0;  // "n": not 0 when the page wants to know what was typed
 };
 
 inline constexpr size_t kMaxCommandBytes = 4096;

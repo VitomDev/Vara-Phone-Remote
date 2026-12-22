@@ -283,12 +283,12 @@ std::optional<Command> ParseCommand(std::string_view json) {
             break;
         }
         case 'x': command.type = CommandType::Release; break;
-        case 'h':
-            command.type = CommandType::Ping;
-            if (!xy(1e9)) return std::nullopt;
-            break;
+        case 'h': command.type = CommandType::Ping; break;
         default: return std::nullopt;
     }
+    const auto number = Number(*object, "n", 1e9);
+    if (!number || *number < 0) return std::nullopt;
+    command.number = static_cast<uint32_t>(*number);
     return command;
 }
 

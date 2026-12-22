@@ -517,6 +517,7 @@ void TrayApp::RunCommands() {
         }
         const Command& command = item.command;
         const bool laserOn = laser_.Mode() != LaserMode::Off;
+        size_t done = 0;
         switch (command.type) {
             case CommandType::Move: {
                 const double scale = MonitorScale(input_.Cursor());
@@ -549,8 +550,8 @@ void TrayApp::RunCommands() {
                 break;
             case CommandType::Button: input_.Button(ButtonFromName(command.name), command.state, item.device); break;
             case CommandType::Wheel: input_.Wheel(command.y, command.x); break;
-            case CommandType::Key: input_.Key(command.name, command.state, item.device); break;
-            case CommandType::Text: input_.Type(command.text); break;
+            case CommandType::Key: done = input_.Key(command.name, command.state, item.device) ? 1 : 0; break;
+            case CommandType::Text: done = input_.Type(command.text); break;
             case CommandType::Laser:
                 laser_.SetMode(command.name == "dot" ? LaserMode::Dot : command.name == "spot" ? LaserMode::Spot : LaserMode::Off);
                 break;
@@ -560,6 +561,7 @@ void TrayApp::RunCommands() {
             case CommandType::Release: input_.ReleaseAll(item.device); break;
             case CommandType::Ping: break;
         }
+        server_.Report(item, done);
     }
 }
 

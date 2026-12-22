@@ -629,7 +629,9 @@ TEST(ParsesCommands) {
     CHECK(laser && laser->type == CommandType::Laser && laser->name == "dot");
     CHECK(ParseCommand("{\"t\":\"r\"}")->type == CommandType::Center);
     CHECK(ParseCommand("{\"t\":\"h\"}")->type == CommandType::Ping);
-    CHECK(ParseCommand("{\"t\":\"h\",\"x\":12}")->x == 12);
+    CHECK(ParseCommand("{\"t\":\"k\",\"k\":\"back\",\"n\":12}")->number == 12);
+    CHECK(ParseCommand("{\"t\":\"s\",\"s\":\"a\"}")->number == 0);
+    CHECK(!ParseCommand("{\"t\":\"s\",\"s\":\"a\",\"n\":-1}"));
     CHECK(ParseCommand("{\"t\":\"x\"}")->type == CommandType::Release);
 }
 
@@ -964,7 +966,7 @@ TEST(ServerHoldsNewPhonesUntilAllowed) {
     CHECK(test.server.TakeCommands().empty());
 
     test.server.AnswerApproval(pending, true);
-    CHECK(phone.Next().payload == "{\"t\":\"hello\",\"pc\":\"TEST-PC\",\"power\":true,\"secure\":false}");
+    CHECK(phone.Next().payload.starts_with("{\"t\":\"hello\",\"pc\":\"TEST-PC\",\"power\":true,\"secure\":false,"));
     CHECK(!test.server.PendingApproval());
     phone.SendFrame(websocket::kText, "{\"t\":\"k\",\"k\":\"enter\"}");
     std::vector<DeviceCommand> commands;
@@ -1107,6 +1109,124 @@ TEST(ServerTakesPostedCommands) {
     CHECK(test.server.TakeCommands().empty());
 }
 
+// What the app does with typed commands, on a thread of its own: takes
+// `accepts` units of each.
+struct FakeApp {
+    explicit FakeApp(Server& server) : thread([this, &server] {
+        while (!stop) {
+            for (const DeviceCommand& item : server.TakeCommands()) {
+                const size_t size = item.command.type == CommandType::Text ? item.command.text.size() : 1;
+                if (item.command.type == CommandType::Text) typed += item.command.text;
+                if (item.command.type == CommandType::Key) typed += L'<';
+                Sleep(delay);
+                server.Report(item, std::min<size_t>(size, accepts));
+            }
+            Sleep(1);
+        }
+    }) {}
+    ~FakeApp() {
+        stop = true;
+        thread.join();
+    }
+    std::atomic<bool> stop{false};
+    std::atomic<size_t> accepts{1000};
+    std::atomic<DWORD> delay{0};
+    std::wstring typed;  // read it once the answers are in
+    std::thread thread;
+};
+
+constexpr char kPage[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+constexpr char kOtherPage[] = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+// A post from the page, its number and the run it knows.
+std::string PostFrom(TestServer& test, const std::string& page, int number, const std::string& run, const std::string& body) {
+    return Request(test.port(), "POST /api/in?t=" + std::string(kToken) + "&d=" + kDevice + "&p=" + page +
+                                    "&n=" + std::to_string(number) + "&r=" + run + " HTTP/1.1\r\nHost: 127.0.0.1:" +
+                                    std::to_string(test.port()) + "\r\nOrigin: " + test.origin() +
+                                    "\r\nConnection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body)
+        .body;
+}
+std::string RunOf(const std::string& hello) {
+    const size_t at = hello.find("\"run\":\"");
+    return at == std::string::npos ? "" : hello.substr(at + 7, 32);
+}
+
+TEST(ServerRunsAPostOnlyOnce) {
+    TestServer test(18790, {kDevice});
+    FakeApp app(test.server);
+    const std::string run = RunOf(PostFrom(test, kPage, 0, "", ""));
+    CHECK(run.size() == 32);
+    const std::string body = "{\"t\":\"k\",\"k\":\"back\",\"n\":1}\n{\"t\":\"s\",\"s\":\"abc\",\"n\":2}";
+    const std::string first = PostFrom(test, kPage, 1, run, body);
+    CHECK(first.find("\"done\":[[1,1],[2,3]]") != std::string::npos);
+    // The browser didn't get the answer and sends it again: the same answer.
+    CHECK(PostFrom(test, kPage, 1, run, body) == first);
+    CHECK(app.typed == L"<abc");
+    // The next one runs, and the first never again.
+    CHECK(PostFrom(test, kPage, 2, run, "{\"t\":\"s\",\"s\":\"d\",\"n\":3}").find("\"done\":[[3,1]]") != std::string::npos);
+    CHECK(PostFrom(test, kPage, 1, run, body).find("done") == std::string::npos);
+    CHECK(app.typed == L"<abcd");
+    // Another tab, or the page loaded again, counts on its own.
+    CHECK(PostFrom(test, kOtherPage, 1, run, "{\"t\":\"s\",\"s\":\"e\",\"n\":1}").find("\"done\":[[1,1]]") != std::string::npos);
+    CHECK(PostFrom(test, kPage, 3, run, "{\"t\":\"s\",\"s\":\"f\",\"n\":4}").find("\"done\":[[4,1]]") != std::string::npos);
+    CHECK(app.typed == L"<abcdef");
+}
+
+TEST(ServerRunsAPostOnceEvenWhileItIsBeingTyped) {
+    TestServer test(18790, {kDevice});
+    FakeApp app(test.server);
+    app.delay = 150;
+    const std::string run = RunOf(PostFrom(test, kPage, 0, "", ""));
+    const std::string body = "{\"t\":\"s\",\"s\":\"abc\",\"n\":1}\n{\"t\":\"s\",\"s\":\"def\",\"n\":2}";
+    std::string answers[3];
+    {
+        std::vector<std::jthread> posts;
+        for (std::string& answer : answers) posts.emplace_back([&] { answer = PostFrom(test, kPage, 1, run, body); });
+    }
+    for (const std::string& answer : answers) CHECK(answer.find("\"done\":[[1,3],[2,3]]") != std::string::npos);
+    CHECK(app.typed == L"abcdef");
+}
+
+TEST(ServerIgnoresAPostMadeForTheOneBefore) {
+    TestServer test(18790, {kDevice});
+    const std::string run = RunOf(PostFrom(test, kPage, 0, "", ""));
+    ServerOptions options;
+    options.address = kLoopback;
+    options.port = 18790;
+    options.token = kToken;
+    options.allowLoopback = true;
+    options.approvedDevices = {kDevice};
+    CHECK(test.server.Start(options));
+    // The one before may have run it.
+    const std::string answer = PostFrom(test, kPage, 5, run, "{\"t\":\"s\",\"s\":\"abc\",\"n\":1}");
+    CHECK(answer.starts_with("{\"t\":\"hello\"") && answer.find("done") == std::string::npos);
+    CHECK(RunOf(answer).size() == 32 && RunOf(answer) != run);
+    CHECK(test.server.TakeCommands().empty());
+    PostFrom(test, kPage, 6, RunOf(answer), "{\"t\":\"m\",\"x\":1,\"y\":1}");
+    CHECK(test.server.TakeCommands().size() == 1);
+}
+
+TEST(ServerSaysWhatWasTyped) {
+    TestServer test(18790, {kDevice});
+    WsClient phone;
+    CHECK(phone.Open(test.port(), test.ws(kDevice), test.origin()));
+    phone.Next();
+    {
+        FakeApp app(test.server);
+        app.accepts = 2;  // Windows didn't take the rest
+        phone.SendFrame(websocket::kText, "{\"t\":\"s\",\"s\":\"abc\",\"n\":7}");
+        CHECK(phone.Next().payload == "{\"t\":\"ack\",\"n\":7,\"c\":2}");
+        app.accepts = 0;
+        phone.SendFrame(websocket::kText, "{\"t\":\"k\",\"k\":\"back\",\"n\":8}");
+        CHECK(phone.Next().payload == "{\"t\":\"ack\",\"n\":8,\"c\":0}");
+    }
+    // Too many commands waiting: the text is dropped, and said so.
+    for (int i = 0; i < 2000; ++i) phone.SendFrame(websocket::kText, "{\"t\":\"m\",\"x\":1,\"y\":0}");
+    phone.SendFrame(websocket::kText, "{\"t\":\"s\",\"s\":\"abc\",\"n\":9}");
+    CHECK(phone.Next().payload == "{\"t\":\"ack\",\"n\":9,\"c\":0}");
+    CHECK(test.server.TakeCommands().size() == 2000);
+}
+
 TEST(ServerTakesTheLongestTextAPageSends) {
     TestServer test(18790, {kDevice});
     WsClient phone;
@@ -1116,8 +1236,8 @@ TEST(ServerTakesTheLongestTextAPageSends) {
     std::string text;
     for (int i = 0; i < 500; ++i) text += "\xE6\x97\xA5";
     phone.SendFrame(websocket::kText, "{\"t\":\"s\",\"s\":\"" + text + "\"}");
-    phone.SendFrame(websocket::kText, "{\"t\":\"h\",\"x\":7}");
-    CHECK(phone.Next().payload == "{\"t\":\"ack\",\"n\":7}");
+    phone.SendFrame(websocket::kPing, "x");
+    CHECK(phone.Next().opcode == websocket::kPong);
     const auto commands = test.server.TakeCommands();
     CHECK(commands.size() == 1 && commands[0].command.text.size() == 500);
 }
@@ -1130,7 +1250,7 @@ TEST(ServerLetsGoForSilentPhones) {
     CHECK(phone.Open(test.port(), test.ws(kDevice), test.origin()));
     phone.Next();
     phone.SendFrame(websocket::kText, "{\"t\":\"c\",\"k\":\"l\",\"s\":\"d\"}");
-    phone.SendFrame(websocket::kText, "{\"t\":\"h\",\"x\":1}");
+    phone.SendFrame(websocket::kPing, "x");
     phone.Next();
     test.server.Tick();
     CHECK(test.server.TakeCommands().size() == 1);
@@ -1140,8 +1260,8 @@ TEST(ServerLetsGoForSilentPhones) {
     const auto commands = test.server.TakeCommands();
     CHECK(commands.size() == 1 && commands[0].command.type == CommandType::Release && !commands[0].disconnected);
     // The connection is still good, and silence counts again from here.
-    phone.SendFrame(websocket::kText, "{\"t\":\"h\",\"x\":2}");
-    CHECK(phone.Next().payload == "{\"t\":\"ack\",\"n\":2}");
+    phone.SendFrame(websocket::kPing, "x");
+    CHECK(phone.Next().opcode == websocket::kPong);
     Sleep(300);
     test.server.Tick();
     CHECK(test.server.TakeCommands().size() == 1);
@@ -1155,7 +1275,7 @@ TEST(ServerNeverDropsReleases) {
     const uint32_t id = test.server.Devices()[0].id;
     for (int i = 0; i < 2100; ++i) phone.SendFrame(websocket::kText, "{\"t\":\"c\",\"k\":\"l\",\"s\":\"d\"}");
     for (int i = 0; i < 50; ++i) phone.SendFrame(websocket::kText, "{\"t\":\"c\",\"k\":\"l\",\"s\":\"u\"}");
-    phone.SendFrame(websocket::kText, "{\"t\":\"h\",\"x\":1}");
+    phone.SendFrame(websocket::kPing, "x");
     phone.Next();
     const auto commands = test.server.TakeCommands();
     CHECK(commands.size() == 2001);
@@ -1173,7 +1293,7 @@ TEST(ServerLetsGoThroughANewConnection) {
     CHECK(after.Open(test.port(), test.ws(kDevice), test.origin()));
     after.Next();
     after.SendFrame(websocket::kText, "{\"t\":\"x\"}");
-    after.SendFrame(websocket::kText, "{\"t\":\"h\",\"x\":1}");
+    after.SendFrame(websocket::kPing, "x");
     after.Next();
     std::set<uint32_t> released;
     for (const auto& item : test.server.TakeCommands()) released.insert(item.device);
@@ -1341,7 +1461,7 @@ TEST(ServesTheSameOverTls) {
     DWORD read = 0;
     WINHTTP_WEB_SOCKET_BUFFER_TYPE type;
     CHECK(WinHttpWebSocketReceive(socket, buffer, sizeof(buffer), &read, &type) == NO_ERROR);
-    CHECK(std::string(buffer, read) == "{\"t\":\"hello\",\"pc\":\"TEST-PC\",\"power\":true,\"secure\":true}");
+    CHECK(std::string(buffer, read).starts_with("{\"t\":\"hello\",\"pc\":\"TEST-PC\",\"power\":true,\"secure\":true,"));
     std::string command = "{\"t\":\"w\",\"x\":0,\"y\":-2}";
     CHECK(WinHttpWebSocketSend(socket, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, command.data(),
                                static_cast<DWORD>(command.size())) == NO_ERROR);

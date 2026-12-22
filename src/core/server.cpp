@@ -8,6 +8,7 @@
 #include <ws2tcpip.h>
 
 #include <algorithm>
+#include <chrono>
 
 namespace vara {
 
@@ -29,6 +30,10 @@ constexpr ULONGLONG kMaxRefusalMs = 10 * 60'000;
 constexpr size_t kMaxIncomingFrame = kMaxCommandBytes;
 // Commands waiting for the app; a phone can't pile up more than this.
 constexpr size_t kMaxQueuedCommands = 2000;
+// Pages whose last post is remembered.
+constexpr size_t kMaxBatches = 64;
+// How long the answer to a post waits to say what was typed.
+constexpr auto kReportWait = std::chrono::seconds(2);
 
 constexpr char kCommonHeaders[] =
     "Cache-Control: no-store\r\n"
@@ -122,6 +127,22 @@ struct Server::Client {
     ULONGLONG lastSeen = 0;
     bool quiet = false;  // silent for so long that what it held was let go
     std::deque<std::string> outbox;  // JSON for the page, sent by its WebSocket
+    int unreported = 0;  // commands from its WebSocket still to be reported
+};
+
+// The commands of one post. A browser sends a post again by itself when the
+// connection drops before the answer: they must not run twice.
+struct Server::Batch {
+    uint64_t number = 0;
+    ULONGLONG at = 0;
+    int unreported = 1;  // commands, and one for the post while it is read
+    std::vector<std::pair<uint32_t, size_t>> done;  // a command's number and how much was done
+};
+
+struct CommandReply {
+    std::weak_ptr<Server::Client> client;
+    std::shared_ptr<Server::Batch> batch;  // for posts
+    uint32_t number = 0;
 };
 
 // --- Server ----------------------------------------------------------------------------
@@ -142,6 +163,8 @@ bool Server::Start(const ServerOptions& options) {
         std::lock_guard lock(mutex_);
         options_ = options;
         commands_.clear();
+        batches_.clear();
+        run_ = GenerateToken();
     }
     for (int offset = 0; offset < kPortsToTry; ++offset) {
         const int port = options.port + offset;
@@ -175,6 +198,7 @@ void Server::Stop() {
     if (acceptThread_.joinable()) acceptThread_.join();
 
     std::unique_lock lock(mutex_);
+    reported_.notify_all();
     for (const auto& [connection, peer] : connections_) shutdown(connection, SD_BOTH);
     idle_.wait(lock, [this] { return connections_.empty(); });
     // Phones that posted have no connection to end; forget them too.
@@ -205,6 +229,23 @@ std::vector<DeviceCommand> Server::TakeCommands() {
     std::vector<DeviceCommand> commands;
     commands.swap(commands_);
     return commands;
+}
+
+void Server::Report(const DeviceCommand& item, size_t done) {
+    if (!item.reply) return;
+    std::lock_guard lock(mutex_);
+    SendReply(*item.reply, done);
+}
+
+void Server::SendReply(const CommandReply& reply, size_t done) {
+    if (reply.batch) {
+        reply.batch->done.emplace_back(reply.number, done);
+        --reply.batch->unreported;
+        reported_.notify_all();
+    } else if (const auto client = reply.client.lock()) {
+        --client->unreported;
+        client->outbox.push_back("{\"t\":\"ack\",\"n\":" + std::to_string(reply.number) + ",\"c\":" + std::to_string(done) + "}");
+    }
 }
 
 std::optional<Device> Server::PendingApproval() const {
@@ -314,7 +355,7 @@ std::string Server::StateJson(const Client& client) const {
     const std::string pc = JsonEscape(ToUtf8(options_.pcName));
     if (!client.info.approved) return "{\"t\":\"wait\",\"pc\":\"" + pc + "\"}";
     return "{\"t\":\"hello\",\"pc\":\"" + pc + "\",\"power\":" + (options_.allowPower ? "true" : "false") +
-           ",\"secure\":" + (options_.tls ? "true" : "false") + "}";
+           ",\"secure\":" + (options_.tls ? "true" : "false") + ",\"run\":\"" + run_ + "\"}";
 }
 
 bool Server::ValidOrigin(const RequestHead& request) const {
@@ -373,31 +414,32 @@ void Server::QueueRelease(const std::string& deviceId) {
     }
 }
 
-void Server::Receive(Client& client, std::string_view json) {
+void Server::Receive(const std::shared_ptr<Client>& client, std::string_view json, const std::shared_ptr<Batch>& batch) {
     bool wasEmpty = false;
     {
         std::lock_guard lock(mutex_);
-        client.lastSeen = GetTickCount64();
-        client.quiet = false;
-        if (!client.info.approved || client.denied) return;
+        client->lastSeen = GetTickCount64();
+        client->quiet = false;
+        if (!client->info.approved || client->denied) return;
         const auto command = ParseCommand(json);
-        if (!command) return;
-        if (command->type == CommandType::Ping) {
-            // Everything sent before this one has arrived.
-            if (command->x > 0) {
-                client.outbox.push_back("{\"t\":\"ack\",\"n\":" + std::to_string(static_cast<int64_t>(command->x)) + "}");
-            }
-            return;
-        }
+        if (!command || command->type == CommandType::Ping) return;
         if (command->type == CommandType::Power && !options_.allowPower) return;
         const bool full = commands_.size() >= kMaxQueuedCommands;
         const bool lifts = (command->type == CommandType::Button || command->type == CommandType::Key) && command->state == 'u';
+        std::shared_ptr<CommandReply> reply;
+        if (command->number != 0) {
+            reply = std::make_shared<CommandReply>(client, batch, command->number);
+            ++(batch ? batch->unreported : client->unreported);
+        }
         wasEmpty = commands_.empty();
         if (command->type == CommandType::Release || (full && lifts)) {
             // Never dropped: a button would stay down.
-            QueueRelease(client.info.deviceId);
+            QueueRelease(client->info.deviceId);
+            if (reply) SendReply(*reply, 0);
         } else if (!full) {
-            commands_.push_back({client.info.id, *command, false});
+            commands_.push_back({client->info.id, *command, false, reply});
+        } else if (reply) {
+            SendReply(*reply, 0);  // dropped: the page must not count on it
         }
     }
     if (wasEmpty) Notify(ServerEvent::Commands);
@@ -518,6 +560,34 @@ bool Server::Handle(Connection& connection, const RequestHead& request, std::str
     return connection.Error(404);
 }
 
+std::shared_ptr<Server::Batch> Server::TakeBatch(const std::string& deviceId, const RequestHead& request, bool& fresh) {
+    fresh = true;
+    auto batch = std::make_shared<Batch>();
+    batch->at = GetTickCount64();
+    const std::string page = QueryParam(request.query, "p").value_or("");
+    const std::string text = QueryParam(request.query, "n").value_or("");
+    if (!IsValidToken(page) || text.empty() || text.size() > 15 || text.find_first_not_of("0123456789") != std::string::npos) {
+        return batch;
+    }
+    // The server that got it may have run it before it ended.
+    if (QueryParam(request.query, "r").value_or("") != run_) return nullptr;
+    batch->number = std::stoull(text);
+    const std::string key = deviceId + page;
+    if (const auto it = batches_.find(key); it != batches_.end()) {
+        if (batch->number < it->second->number) return nullptr;
+        if (batch->number == it->second->number) {
+            fresh = false;
+            return it->second;
+        }
+    }
+    batches_[key] = batch;
+    if (batches_.size() > kMaxBatches) {
+        batches_.erase(std::min_element(batches_.begin(), batches_.end(),
+                                        [](const auto& a, const auto& b) { return a.second->at < b.second->at; }));
+    }
+    return batch;
+}
+
 bool Server::HandlePost(Connection& connection, const RequestHead& request, const std::string& body, uint32_t peer) {
     const std::string deviceId = QueryParam(request.query, "d").value_or("");
     if (!TokensEqual(QueryParam(request.query, "t").value_or(""), options_.token) || !ValidDeviceId(deviceId)) {
@@ -526,7 +596,9 @@ bool Server::HandlePost(Connection& connection, const RequestHead& request, cons
     if (!ValidOrigin(request)) return connection.Error(403);
 
     std::shared_ptr<Client> client;
+    std::shared_ptr<Batch> batch;
     bool added = false;
+    bool fresh = false;
     {
         std::lock_guard lock(mutex_);
         for (const auto& existing : clients_) {
@@ -540,6 +612,7 @@ bool Server::HandlePost(Connection& connection, const RequestHead& request, cons
             client->lastSeen = GetTickCount64();
             client->quiet = false;
             client->outbox.clear();  // the answer below carries the state
+            if (!body.empty()) batch = TakeBatch(deviceId, request, fresh);
         }
     }
     // Answered without the lock: a slow phone must not hold up the others.
@@ -548,18 +621,30 @@ bool Server::HandlePost(Connection& connection, const RequestHead& request, cons
 
     // One command per line.
     size_t start = 0;
-    while (start < body.size()) {
+    while (batch && fresh && start < body.size()) {
         size_t end = body.find('\n', start);
         if (end == std::string::npos) end = body.size();
-        if (end > start) Receive(*client, std::string_view(body).substr(start, end - start));
+        if (end > start) Receive(client, std::string_view(body).substr(start, end - start), batch);
         start = end + 1;
     }
 
     std::string state;
     bool denied;
     {
-        std::lock_guard lock(mutex_);
+        std::unique_lock lock(mutex_);
+        std::string done;
+        if (batch) {
+            if (fresh) --batch->unreported;
+            reported_.notify_all();
+            // The same answer for one that arrived again, maybe while the
+            // first is still being typed.
+            reported_.wait_for(lock, kReportWait, [&] { return batch->unreported == 0 || !running_; });
+            for (const auto& [number, count] : batch->done) {
+                done += (done.empty() ? "[" : ",[") + std::to_string(number) + "," + std::to_string(count) + "]";
+            }
+        }
         state = StateJson(*client);
+        if (!done.empty()) state.insert(state.size() - 1, ",\"done\":[" + done + "]");
         denied = client->denied;
     }
     if (denied) RemoveClient(client);
@@ -595,11 +680,13 @@ void Server::ServeWebSocket(Connection& connection, const RequestHead& request, 
     std::vector<std::string> outgoing;
     while (open && running_) {
         bool closeAfterSending = false;
+        bool waiting = false;
         {
             std::lock_guard lock(mutex_);
             outgoing.assign(client->outbox.begin(), client->outbox.end());
             client->outbox.clear();
             closeAfterSending = client->denied;
+            waiting = client->unreported > 0;
             if (GetTickCount64() - client->lastSeen > kWebSocketSilenceMs) open = false;
             if (const auto it = connections_.find(connection.Socket()); it != connections_.end()) {
                 it->second.deadline = GetTickCount64() + kHttpTimeoutMs;
@@ -612,7 +699,7 @@ void Server::ServeWebSocket(Connection& connection, const RequestHead& request, 
             connection.Write(websocket::EncodeFrame(websocket::kClose, std::string("\x03\xE8", 2)));
             break;
         }
-        if (!open || !connection.WaitReadable(100)) continue;
+        if (!open || !connection.WaitReadable(waiting ? 5 : 100)) continue;
 
         char chunk[4096];
         const int received = connection.Read(chunk, sizeof(chunk));
@@ -626,7 +713,7 @@ void Server::ServeWebSocket(Connection& connection, const RequestHead& request, 
                 open = false;
                 break;
             }
-            if (frame.opcode == websocket::kText && frame.fin) Receive(*client, frame.payload);
+            if (frame.opcode == websocket::kText && frame.fin) Receive(client, frame.payload);
             if (frame.opcode == websocket::kPing) {
                 {
                     std::lock_guard lock(mutex_);
