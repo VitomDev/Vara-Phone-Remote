@@ -11,6 +11,7 @@
 #include <windows.h>
 #include <shellapi.h>
 
+#include <set>
 #include <string>
 #include <vector>
 
@@ -74,6 +75,11 @@ private:
     bool closeHintShown_ = false;
     bool asking_ = false;
     bool allowNotSecure_ = false;
+    // Without encryption anyone on the network may read the link and the
+    // phones' ids: these are used then, instead of the ones in the settings,
+    // and are gone once the connection is secure or Vara exits.
+    std::string notSecureToken_;
+    std::set<std::string> notSecureDevices_;
 
     Settings settings_;
     Server server_;

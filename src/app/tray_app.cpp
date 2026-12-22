@@ -392,13 +392,24 @@ void TrayApp::StartServer() {
         ServerOptions options;
         options.address = address_;
         options.port = settings_.port;
-        options.token = settings_.token;
+        const bool secure = certificate_.IsLoaded();
+        if (secure) {
+            notSecureToken_.clear();
+            notSecureDevices_.clear();
+        } else if (notSecureToken_.empty()) {
+            notSecureToken_ = GenerateToken();
+        }
+        options.token = secure ? settings_.token : notSecureToken_;
         options.pcName = pcName_;
         options.touchIcon = touchIcon_;
         options.tls = certificate_.Credentials();
         options.requireApproval = settings_.approveNewDevices;
         options.allowPower = settings_.allowPower;
-        for (const auto& device : settings_.devices) options.approvedDevices.insert(device.first);
+        if (secure) {
+            for (const auto& device : settings_.devices) options.approvedDevices.insert(device.first);
+        } else {
+            options.approvedDevices = notSecureDevices_;
+        }
         // The stable link: the PC answers its own .local name, so a saved
         // link survives a new IP. Without the responder, the IP it is.
         if (settings_.stableLink && mdns_.Start(host, address_)) options.hostName = host;
@@ -429,11 +440,17 @@ void TrayApp::AskApprovals() {
     while (const auto device = server_.PendingApproval()) {
         const std::wstring question = L"Allow " + device->name + L" (" + FormatIPv4(device->address) + L") to control this PC?";
         HWND owner = mainWindow_.IsVisible() ? mainWindow_.window() : nullptr;
+        const bool secure = server_.IsSecure();
         const bool allow = AskToAllow(owner, instance_, question,
-                                      L"It could move the mouse, type and press keys with Vara.\n\n"
-                                      L"Allow it only if it's your phone. Vara remembers your answer.");
+                                      std::wstring(L"It could move the mouse, type and press keys with Vara.\n\n") +
+                                          (secure ? L"Allow it only if it's your phone. Vara remembers your answer."
+                                                  : L"Allow it only if it's your phone. Vara remembers your answer until you exit it."));
         if (exiting_) break;
-        if (allow) {
+        // Asked over the other kind of connection, which ended meanwhile.
+        if (server_.IsSecure() != secure) continue;
+        if (allow && !secure) {
+            notSecureDevices_.insert(device->deviceId);
+        } else if (allow) {
             settings_.devices[device->deviceId] = device->name;
             settings_.Save();
         }
@@ -450,6 +467,7 @@ void TrayApp::AskNotSecure() {
         L"Vara could not make its certificate, so the connection with the phone can't be encrypted.\n\n"
         L"If you go on, everything you type on the phone and the link itself travel unencrypted: anyone on this network "
         L"could read them and control this PC. The pointer won't work either, only the touchpad and the keys.\n\n"
+        L"Phones need to scan the code again: this connection has a link of its own, which ends with it.\n\n"
         L"Go on without encryption, until you exit Vara?",
         L"Vara Phone Remote", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST);
     asking_ = false;
@@ -465,8 +483,12 @@ void TrayApp::NewLink() {
                     L"Vara Phone Remote", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) {
         return;
     }
-    settings_.token = GenerateToken();
-    settings_.Save();
+    if (server_.IsSecure()) {
+        settings_.token = GenerateToken();
+        settings_.Save();
+    } else {
+        notSecureToken_.clear();  // StartServer makes another
+    }
     StartServer();
 }
 
@@ -690,6 +712,7 @@ bool TrayApp::ApplySettings(const Settings& settings, bool autostart, std::wstri
 void TrayApp::ForgetDevices() {
     settings_.devices.clear();
     settings_.Save();
+    notSecureDevices_.clear();
     server_.ForgetDevices();
 }
 
