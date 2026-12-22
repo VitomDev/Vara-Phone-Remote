@@ -42,6 +42,8 @@ private:
 
     void StartServer();
     void PauseServer();
+    // Without a certificate: whether to go on unencrypted, until Vara exits.
+    void AskNotSecure();
     void NewLink();
     void CheckNetwork();
     void OnDevicesChanged();
@@ -71,6 +73,7 @@ private:
     bool exiting_ = false;
     bool closeHintShown_ = false;
     bool asking_ = false;
+    bool allowNotSecure_ = false;
 
     Settings settings_;
     Server server_;

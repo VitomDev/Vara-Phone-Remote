@@ -22,6 +22,7 @@ namespace {
 
 constexpr UINT WM_APP_TRAY = WM_APP + 10;
 constexpr UINT WM_APP_SERVER = WM_APP + 11;
+constexpr UINT WM_APP_ASK_NOT_SECURE = WM_APP + 13;
 
 constexpr UINT_PTR kTickTimer = 1;
 constexpr UINT kTickMs = 1000;
@@ -281,6 +282,7 @@ void TrayApp::UpdateTrayTip() {
         case ServerState::Paused: tip += L"paused"; break;
         case ServerState::NoNetwork: tip += L"no local network"; break;
         case ServerState::PortBusy: tip += L"could not start"; break;
+        case ServerState::NotSecure: tip += L"no secure connection"; break;
     }
     if (tip == trayTip_) return;
     trayTip_ = tip;
@@ -359,7 +361,22 @@ void TrayApp::StartServer() {
         address_ = *address;
         const std::string host = hostLabel_ + ".local";
         // Made once and kept: a phone that accepted it isn't asked again.
-        if (!certificate_.IsLoaded()) certificate_.Load(DataDirectory() / L"certificate.cer", kTlsKeyName, host);
+        const auto certificateFile = DataDirectory() / L"certificate.cer";
+        if (!certificate_.IsLoaded() && !certificate_.Load(certificateFile, kTlsKeyName, host)) {
+            // A damaged key can be in the way of a new one.
+            TlsCertificate::DeleteKey(kTlsKeyName);
+            certificate_.Load(certificateFile, kTlsKeyName, host);
+        }
+        if (!certificate_.IsLoaded() && !allowNotSecure_) {
+            // Never unencrypted without asking. Asked later: this may run
+            // while Vara is starting.
+            state_ = ServerState::NotSecure;
+            PostMessageW(window_, WM_APP_ASK_NOT_SECURE, 0, 0);
+            UpdateTrayTip();
+            UpdateTrayIcon();
+            mainWindow_.Refresh();
+            return;
+        }
         ServerOptions options;
         options.address = address_;
         options.port = settings_.port;
@@ -411,6 +428,22 @@ void TrayApp::AskApprovals() {
         server_.AnswerApproval(*device, allow);
     }
     asking_ = false;
+}
+
+void TrayApp::AskNotSecure() {
+    if (asking_ || exiting_ || state_ != ServerState::NotSecure) return;
+    asking_ = true;
+    const int answer = MessageBoxW(
+        mainWindow_.IsVisible() ? mainWindow_.window() : nullptr,
+        L"Vara could not make its certificate, so the connection with the phone can't be encrypted.\n\n"
+        L"If you go on, everything you type on the phone and the link itself travel unencrypted: anyone on this network "
+        L"could read them and control this PC. The pointer won't work either, only the touchpad and the keys.\n\n"
+        L"Go on without encryption, until you exit Vara?",
+        L"Vara Phone Remote", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST);
+    asking_ = false;
+    if (exiting_ || answer != IDYES) return;
+    allowNotSecure_ = true;
+    if (state_ == ServerState::NotSecure) StartServer();
 }
 
 void TrayApp::NewLink() {
@@ -709,6 +742,9 @@ LRESULT TrayApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                     break;
                 case ServerEvent::DevicesChanged: OnDevicesChanged(); break;
             }
+            return 0;
+        case WM_APP_ASK_NOT_SECURE:
+            AskNotSecure();
             return 0;
         case WM_APP_SHOW_WINDOW:
             ShowWindow();

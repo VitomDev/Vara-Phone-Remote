@@ -50,7 +50,11 @@ bool WriteFileBytes(const std::filesystem::path& path, const BYTE* data, size_t 
         std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
         if (!file) return false;
         file.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
-        if (!file) return false;
+        file.close();  // the last bytes are written here: check after it
+        if (!file) {
+            std::filesystem::remove(temporary, error);
+            return false;
+        }
     }
     return MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE;
 }

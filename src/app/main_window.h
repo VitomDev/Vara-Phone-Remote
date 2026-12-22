@@ -19,6 +19,7 @@ enum class ServerState {
     Paused,     // stopped from the window or the tray menu
     NoNetwork,  // the PC is on no private network
     PortBusy,   // no free port to listen on
+    NotSecure,  // no certificate, and the user hasn't accepted going without
 };
 
 // What the window shows, read from the app on every refresh.

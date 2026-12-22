@@ -66,6 +66,7 @@ std::wstring StatusLine(const ViewState& view) {
         case ServerState::Paused: return L"Paused";
         case ServerState::NoNetwork: return L"No local network";
         case ServerState::PortBusy: return L"Could not start";
+        case ServerState::NotSecure: return L"No secure connection";
     }
     return {};
 }
@@ -75,6 +76,7 @@ std::wstring DetailLine(const ViewState& view) {
         case ServerState::Running: return view.address;
         case ServerState::Paused: return L"Phones can't connect until you resume";
         case ServerState::NoNetwork: return L"Vara starts as soon as the PC is on a network";
+        case ServerState::NotSecure: return L"Vara could not make its certificate";
         case ServerState::PortBusy:
             return L"Ports " + std::to_wstring(view.port) + L"–" + std::to_wstring(view.port + 9) +
                    L" are in use. Choose another in Settings.";
@@ -442,8 +444,8 @@ void MainWindow::Paint(HDC dc) {
     DrawTextIn(dc, smallFont_, theme_.secondaryText,
                view_.secure ? L"The first time, the phone warns that the connection isn't private: Vara uses its own "
                               L"certificate for your home network. Tap Advanced (or Show Details) and continue."
-                            : L"The secure link could not be set up, so the phone's motion sensors are off. The touchpad "
-                              L"and keys still work.",
+                            : L"This connection is not encrypted: others on the network could read what you type. The "
+                              L"phone's motion sensors are off; the touchpad and keys still work.",
                hintRect_, DT_LEFT | DT_WORDBREAK);
 }
 
@@ -471,6 +473,7 @@ void MainWindow::PaintQr(HDC dc) {
     RECT inner = qrRect_;
     InflateRect(&inner, -Scale(24), 0);
     const wchar_t* message = view_.state == ServerState::Paused     ? L"Vara is paused.\nResume to show the code."
+                             : view_.state == ServerState::NotSecure ? L"The connection can't be encrypted.\nPhones can't connect."
                              : view_.state == ServerState::PortBusy ? L"The port is in use.\nChoose another one in Settings."
                                                                     : L"Connect this PC to the same\nnetwork as your phone.";
     RECT measure = inner;
@@ -495,7 +498,7 @@ void MainWindow::DrawItem(const DRAWITEMSTRUCT& item) {
         case kPauseResume:
             DrawButton(item, theme_, fonts, running ? ButtonStyle::Standard : ButtonStyle::Primary,
                        running ? icons::kPause : icons::kPlay,
-                       running ? L"Pause" : view_.state == ServerState::PortBusy ? L"Try again" : L"Resume", radius);
+                       running ? L"Pause" : view_.state == ServerState::PortBusy || view_.state == ServerState::NotSecure ? L"Try again" : L"Resume", radius);
             break;
         case kSettings:
             DrawButton(item, theme_, fonts, ButtonStyle::Subtle, icons::kSettings, L"Settings", radius);
