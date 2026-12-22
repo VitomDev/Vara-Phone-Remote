@@ -21,7 +21,8 @@ enum class CommandType {
     Text,    // "s": text to type
     Power,   // "p": lock, sleep, screenoff, restart or shutdown
     Laser,   // "l": the on-screen pointer; name off, dot or spot
-    Ping,    // "h": keeps the connection alive
+    Release, // "x": let go of every button and key this phone holds
+    Ping,    // "h": keeps the connection alive; with x, the PC answers it got here
 };
 
 struct Command {

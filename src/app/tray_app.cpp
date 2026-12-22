@@ -418,7 +418,7 @@ void TrayApp::OnDevicesChanged() {
 void TrayApp::RunCommands() {
     for (const DeviceCommand& item : server_.TakeCommands()) {
         if (item.disconnected) {
-            input_.ReleaseAll();
+            input_.ReleaseAll(item.device);
             continue;
         }
         const Command& command = item.command;
@@ -440,7 +440,7 @@ void TrayApp::RunCommands() {
                 if (laserOn) {
                     laser_.MoveTo(target);
                 } else {
-                    input_.MoveTo(target.x, target.y);
+                    input_.PointTo(target.x, target.y);
                 }
                 break;
             }
@@ -453,9 +453,9 @@ void TrayApp::RunCommands() {
                     input_.Center();
                 }
                 break;
-            case CommandType::Button: input_.Button(ButtonFromName(command.name), command.state); break;
+            case CommandType::Button: input_.Button(ButtonFromName(command.name), command.state, item.device); break;
             case CommandType::Wheel: input_.Wheel(command.y, command.x); break;
-            case CommandType::Key: input_.Key(command.name, command.state); break;
+            case CommandType::Key: input_.Key(command.name, command.state, item.device); break;
             case CommandType::Text: input_.Type(command.text); break;
             case CommandType::Laser:
                 laser_.SetMode(command.name == "dot" ? LaserMode::Dot : command.name == "spot" ? LaserMode::Spot : LaserMode::Off);
@@ -463,6 +463,7 @@ void TrayApp::RunCommands() {
             case CommandType::Power:
                 if (settings_.allowPower) RunPower(command.name);
                 break;
+            case CommandType::Release: input_.ReleaseAll(item.device); break;
             case CommandType::Ping: break;
         }
     }
@@ -667,6 +668,7 @@ LRESULT TrayApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             if (wParam == kTickTimer && !exiting_) {
                 CheckNetwork();
                 server_.Tick();
+                input_.RetryReleases();
                 laser_.KeepOnTop();
                 UpdateTrayTip();
             }

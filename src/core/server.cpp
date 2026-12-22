@@ -18,7 +18,7 @@ constexpr size_t kMaxBodyBytes = 16 * 1024;
 constexpr size_t kMaxConnections = 32;
 constexpr size_t kMaxClients = 8;
 constexpr DWORD kHttpTimeoutMs = 30'000;
-// A WebSocket that stays silent this long is gone: the page pings every 5 s.
+// A WebSocket that stays silent this long is gone: the page pings every 3 s.
 constexpr ULONGLONG kWebSocketSilenceMs = 20'000;
 // A phone that posts its commands polls at least every 3 s.
 constexpr ULONGLONG kPostSilenceMs = 10'000;
@@ -117,6 +117,7 @@ struct Server::Client {
     bool webSocket = false;
     bool denied = false;
     ULONGLONG lastSeen = 0;
+    bool quiet = false;  // silent for so long that what it held was let go
     std::deque<std::string> outbox;  // JSON for the page, sent by its WebSocket
 };
 
@@ -255,15 +256,24 @@ void Server::SetAllowPower(bool allow) {
 }
 
 void Server::Tick() {
-    std::vector<std::shared_ptr<Client>> quiet;
+    std::vector<std::shared_ptr<Client>> gone;
+    bool released = false;
     {
         std::lock_guard lock(mutex_);
         const ULONGLONG now = GetTickCount64();
         for (const auto& client : clients_) {
-            if (!client->webSocket && now - client->lastSeen > kPostSilenceMs) quiet.push_back(client);
+            const ULONGLONG silence = now - client->lastSeen;
+            if (!client->webSocket && silence > kPostSilenceMs) gone.push_back(client);
+            // The connection may still come back; a stuck button can't wait.
+            if (client->info.approved && !client->quiet && silence > options_.heldSilenceMs) {
+                client->quiet = true;
+                commands_.push_back({client->info.id, {CommandType::Release}, false});
+                released = true;
+            }
         }
     }
-    for (const auto& client : quiet) RemoveClient(client);
+    if (released) Notify(ServerEvent::Commands);
+    for (const auto& client : gone) RemoveClient(client);
 }
 
 void Server::Notify(ServerEvent event) {
@@ -315,18 +325,45 @@ void Server::RemoveClient(const std::shared_ptr<Client>& client) {
     Notify(ServerEvent::DevicesChanged);
 }
 
+void Server::QueueRelease(const std::string& deviceId) {
+    for (const auto& client : clients_) {
+        if (client->info.deviceId != deviceId || !client->info.approved) continue;
+        // Past the limit only releases get in, so one for each phone is enough.
+        const auto isOurs = [&](const DeviceCommand& item) { return item.device == client->info.id; };
+        if (commands_.size() > kMaxQueuedCommands &&
+            std::any_of(commands_.begin() + static_cast<std::ptrdiff_t>(kMaxQueuedCommands), commands_.end(), isOurs)) {
+            continue;
+        }
+        commands_.push_back({client->info.id, {CommandType::Release}, false});
+    }
+}
+
 void Server::Receive(Client& client, std::string_view json) {
     bool wasEmpty = false;
     {
         std::lock_guard lock(mutex_);
         client.lastSeen = GetTickCount64();
+        client.quiet = false;
         if (!client.info.approved || client.denied) return;
         const auto command = ParseCommand(json);
-        if (!command || command->type == CommandType::Ping) return;
+        if (!command) return;
+        if (command->type == CommandType::Ping) {
+            // Everything sent before this one has arrived.
+            if (command->x > 0) {
+                client.outbox.push_back("{\"t\":\"ack\",\"n\":" + std::to_string(static_cast<int64_t>(command->x)) + "}");
+            }
+            return;
+        }
         if (command->type == CommandType::Power && !options_.allowPower) return;
-        if (commands_.size() >= kMaxQueuedCommands) return;
+        const bool full = commands_.size() >= kMaxQueuedCommands;
+        const bool lifts = (command->type == CommandType::Button || command->type == CommandType::Key) && command->state == 'u';
         wasEmpty = commands_.empty();
-        commands_.push_back({client.info.id, *command, false});
+        if (command->type == CommandType::Release || (full && lifts)) {
+            // Never dropped: a button would stay down.
+            QueueRelease(client.info.deviceId);
+        } else if (!full) {
+            commands_.push_back({client.info.id, *command, false});
+        }
     }
     if (wasEmpty) Notify(ServerEvent::Commands);
 }
@@ -459,6 +496,7 @@ bool Server::HandlePost(Connection& connection, const RequestHead& request, cons
             added = true;
         }
         client->lastSeen = GetTickCount64();
+        client->quiet = false;
         client->outbox.clear();  // the answer below carries the state
     }
     if (added) Notify(client->info.approved ? ServerEvent::DevicesChanged : ServerEvent::ApprovalRequested);
@@ -545,6 +583,7 @@ void Server::ServeWebSocket(Connection& connection, const RequestHead& request, 
                 {
                     std::lock_guard lock(mutex_);
                     client->lastSeen = GetTickCount64();
+                    client->quiet = false;
                 }
                 if (!connection.Write(websocket::EncodeFrame(websocket::kPong, frame.payload))) open = false;
             }

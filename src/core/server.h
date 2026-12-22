@@ -59,6 +59,9 @@ struct ServerOptions {
     bool allowPower = true;
     std::set<std::string> approvedDevices;
     bool allowLoopback = false;  // tests talk to 127.0.0.1
+    // A phone silent this long lets go of what it holds; the page is heard
+    // at least every 6 s.
+    ULONGLONG heldSilenceMs = 8'000;
 };
 
 // The small HTTPS and WebSocket server the phone talks to: it serves the
@@ -106,7 +109,8 @@ public:
     void SetRequireApproval(bool require);
     void SetAllowPower(bool allow);
 
-    // Drops phones using posts that went quiet. Call about once a second.
+    // Lets go of what silent phones hold and drops those using posts that
+    // went quiet. Call about once a second.
     void Tick();
 
 private:
@@ -123,6 +127,9 @@ private:
     std::shared_ptr<Client> AddClient(const RequestHead& request, const std::string& deviceId, uint32_t peer, bool webSocket);
     void RemoveClient(const std::shared_ptr<Client>& client);
     void Receive(Client& client, std::string_view json);
+    // Needs mutex_. Queues letting go of everything the phone holds, through
+    // any of its connections.
+    void QueueRelease(const std::string& deviceId);
     std::string StateJson(const Client& client) const;  // needs mutex_
     bool ValidOrigin(const RequestHead& request) const;
     void Notify(ServerEvent event);

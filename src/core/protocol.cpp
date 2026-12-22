@@ -282,7 +282,11 @@ std::optional<Command> ParseCommand(std::string_view json) {
             if (command.name != "off" && command.name != "dot" && command.name != "spot") return std::nullopt;
             break;
         }
-        case 'h': command.type = CommandType::Ping; break;
+        case 'x': command.type = CommandType::Release; break;
+        case 'h':
+            command.type = CommandType::Ping;
+            if (!xy(1e9)) return std::nullopt;
+            break;
         default: return std::nullopt;
     }
     return command;

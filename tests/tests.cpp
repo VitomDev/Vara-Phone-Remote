@@ -148,7 +148,13 @@ std::string UpgradeRequest(const std::string& target, int port, const std::strin
 std::string ClientFrame(uint8_t opcode, const std::string& payload) {
     std::string frame;
     frame += static_cast<char>(0x80 | opcode);
-    frame += static_cast<char>(0x80 | payload.size());
+    if (payload.size() < 126) {
+        frame += static_cast<char>(0x80 | payload.size());
+    } else {
+        frame += static_cast<char>(0x80 | 126);
+        frame += static_cast<char>(payload.size() >> 8);
+        frame += static_cast<char>(payload.size() & 0xFF);
+    }
     const char mask[4] = {0x12, 0x34, 0x56, 0x78};
     frame.append(mask, 4);
     for (size_t i = 0; i < payload.size(); ++i) frame += static_cast<char>(payload[i] ^ mask[i & 3]);
@@ -221,8 +227,8 @@ struct WsClient {
 struct TestServer {
     Server server;
 
-    explicit TestServer(int port = 18790, std::set<std::string> approved = {}, const std::string& hostName = "") {
-        ServerOptions options;
+    explicit TestServer(int port = 18790, std::set<std::string> approved = {}, const std::string& hostName = "",
+                        ServerOptions options = {}) {
         options.hostName = hostName;
         options.address = kLoopback;
         options.port = port;
@@ -622,6 +628,8 @@ TEST(ParsesCommands) {
     CHECK(laser && laser->type == CommandType::Laser && laser->name == "dot");
     CHECK(ParseCommand("{\"t\":\"r\"}")->type == CommandType::Center);
     CHECK(ParseCommand("{\"t\":\"h\"}")->type == CommandType::Ping);
+    CHECK(ParseCommand("{\"t\":\"h\",\"x\":12}")->x == 12);
+    CHECK(ParseCommand("{\"t\":\"x\"}")->type == CommandType::Release);
 }
 
 TEST(ParsesTypedText) {
@@ -998,6 +1006,83 @@ TEST(ServerTakesPostedCommands) {
     // A stranger waits, like over a WebSocket.
     CHECK(post(kOtherDevice, "{\"t\":\"k\",\"k\":\"tab\"}", test.origin()).body.starts_with("{\"t\":\"wait\""));
     CHECK(test.server.TakeCommands().empty());
+}
+
+TEST(ServerTakesTheLongestTextAPageSends) {
+    TestServer test(18790, {kDevice});
+    WsClient phone;
+    CHECK(phone.Open(test.port(), test.ws(kDevice), test.origin()));
+    phone.Next();
+    // 500 characters of three bytes: one chunk of the page.
+    std::string text;
+    for (int i = 0; i < 500; ++i) text += "\xE6\x97\xA5";
+    phone.SendFrame(websocket::kText, "{\"t\":\"s\",\"s\":\"" + text + "\"}");
+    phone.SendFrame(websocket::kText, "{\"t\":\"h\",\"x\":7}");
+    CHECK(phone.Next().payload == "{\"t\":\"ack\",\"n\":7}");
+    const auto commands = test.server.TakeCommands();
+    CHECK(commands.size() == 1 && commands[0].command.text.size() == 500);
+}
+
+TEST(ServerLetsGoForSilentPhones) {
+    ServerOptions options;
+    options.heldSilenceMs = 200;
+    TestServer test(18790, {kDevice}, "", options);
+    WsClient phone;
+    CHECK(phone.Open(test.port(), test.ws(kDevice), test.origin()));
+    phone.Next();
+    phone.SendFrame(websocket::kText, "{\"t\":\"c\",\"k\":\"l\",\"s\":\"d\"}");
+    phone.SendFrame(websocket::kText, "{\"t\":\"h\",\"x\":1}");
+    phone.Next();
+    test.server.Tick();
+    CHECK(test.server.TakeCommands().size() == 1);
+    Sleep(300);
+    test.server.Tick();
+    test.server.Tick();
+    const auto commands = test.server.TakeCommands();
+    CHECK(commands.size() == 1 && commands[0].command.type == CommandType::Release && !commands[0].disconnected);
+    // The connection is still good, and silence counts again from here.
+    phone.SendFrame(websocket::kText, "{\"t\":\"h\",\"x\":2}");
+    CHECK(phone.Next().payload == "{\"t\":\"ack\",\"n\":2}");
+    Sleep(300);
+    test.server.Tick();
+    CHECK(test.server.TakeCommands().size() == 1);
+}
+
+TEST(ServerNeverDropsReleases) {
+    TestServer test(18790, {kDevice});
+    WsClient phone;
+    CHECK(phone.Open(test.port(), test.ws(kDevice), test.origin()));
+    phone.Next();
+    const uint32_t id = test.server.Devices()[0].id;
+    for (int i = 0; i < 2100; ++i) phone.SendFrame(websocket::kText, "{\"t\":\"c\",\"k\":\"l\",\"s\":\"d\"}");
+    for (int i = 0; i < 50; ++i) phone.SendFrame(websocket::kText, "{\"t\":\"c\",\"k\":\"l\",\"s\":\"u\"}");
+    phone.SendFrame(websocket::kText, "{\"t\":\"h\",\"x\":1}");
+    phone.Next();
+    const auto commands = test.server.TakeCommands();
+    CHECK(commands.size() == 2001);
+    CHECK(commands.back().command.type == CommandType::Release && commands.back().device == id);
+}
+
+TEST(ServerLetsGoThroughANewConnection) {
+    // The old connection of a phone may take a while to be given up.
+    TestServer test(18790, {kDevice, kOtherDevice});
+    WsClient before, after, other;
+    CHECK(before.Open(test.port(), test.ws(kDevice), test.origin()));
+    before.Next();
+    CHECK(other.Open(test.port(), test.ws(kOtherDevice), test.origin()));
+    other.Next();
+    CHECK(after.Open(test.port(), test.ws(kDevice), test.origin()));
+    after.Next();
+    after.SendFrame(websocket::kText, "{\"t\":\"x\"}");
+    after.SendFrame(websocket::kText, "{\"t\":\"h\",\"x\":1}");
+    after.Next();
+    std::set<uint32_t> released;
+    for (const auto& item : test.server.TakeCommands()) released.insert(item.device);
+    std::set<uint32_t> expected;
+    for (const Device& device : test.server.Devices()) {
+        if (device.deviceId == kDevice) expected.insert(device.id);
+    }
+    CHECK(expected.size() == 2 && released == expected);
 }
 
 TEST(ServerStopsAndDisconnects) {

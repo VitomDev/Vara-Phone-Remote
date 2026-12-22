@@ -329,14 +329,22 @@ function overlay(spin, title, text) {
 }
 
 function setState(msg) {
+  if (msg.t === 'ack') { if (msg.n === typeMark) typeWaiting = false; return; }
   if (msg.pc) pcName = msg.pc;
   if (msg.t === 'hello') {
+    const back = !ready;
     ready = true;
     failures = 0;
     overlay(false, '');
     $('sub').textContent = pcName ? 'Connected to ' + pcName : 'Connected';
     $('dot').className = 'dot ok';
     $('powerCard').classList.toggle('hidden', !msg.power);
+    if (back) {
+      // Letting go of a button may have been lost with the old connection.
+      altHeld = false;
+      sendRaw({ t: 'x' });
+      syncTyping();
+    }
   } else if (msg.t === 'wait') {
     ready = false;
     overlay(true, 'Allow this phone on the PC', 'Vara is asking on ' + (pcName || 'the PC') + ' whether this phone may control it. Choose Allow there; you only need to do it once.');
@@ -363,7 +371,7 @@ function connect() {
   } catch (e) { ws = null; onClosed(false); return; }
   ws.onopen = () => { opened = true; everOpened = true; };
   ws.onmessage = (event) => { try { setState(JSON.parse(event.data)); } catch (e) {} };
-  ws.onclose = () => { ws = null; onClosed(opened); };
+  ws.onclose = () => { ws = null; if (typeWaiting) typingUnsure(); onClosed(opened); };
 }
 
 function onClosed(opened) {
@@ -396,13 +404,23 @@ function postFlush() {
   if (postBusy || stopped) return;
   postBusy = true;
   lastPost = Date.now();
-  const body = postQueue.join('\n');
-  postQueue = [];
-  fetch('/api/in?t=' + encodeURIComponent(token) + '&d=' + deviceId, { method: 'POST', body: body, cache: 'no-store' })
+  // The PC takes 16 KB at a time, and a character is up to 3 bytes.
+  let count = 0, size = 0;
+  while (count < postQueue.length && (!count || size + postQueue[count].json.length < 5000)) size += postQueue[count++].json.length + 1;
+  const batch = postQueue.splice(0, count);
+  const body = batch.map((item) => item.json).join('\n');
+  const settle = () => batch.splice(0).filter((item) => item.done).map((item) => item.done()).length;
+  fetch('/api/in?t=' + encodeURIComponent(token) + '&d=' + deviceId, { method: 'POST', body: body, cache: 'no-store', keepalive: true })
     .then((r) => { if (r.status === 403) throw new Error('link'); return r.json(); })
-    .then((msg) => { postBusy = false; setState(msg); if (postQueue.length) postFlush(); })
+    .then((msg) => { postBusy = false; settle(); setState(msg); if (postQueue.length) postFlush(); else syncTyping(); })
     .catch((e) => {
       postBusy = false; ready = false;
+      // It may have arrived or not: sending it again could click or type
+      // twice. What was still waiting is stale; only the text is kept, in
+      // its box. The PC is told to let go of everything on the way back.
+      if (settle()) typingUnsure();
+      postQueue = [];
+      typingBusy = 0;
       if (e && e.message === 'link') {
         stopped = true;
         overlay(false, 'This link has changed', 'Scan the new QR code in Vara on your PC.');
@@ -418,11 +436,16 @@ function send(obj) {
   flushMotion();
   sendRaw(obj);
 }
-function sendRaw(obj) {
-  if (!ready) return;
-  const json = JSON.stringify(obj);
-  if (postMode) { postQueue.push(json); if (!postBusy) postFlush(); return; }
-  if (ws && ws.readyState === 1) ws.send(json);
+// False when it can't be sent now. `done` runs once it has been: with posts,
+// when the PC answers.
+function sendRaw(obj, done) {
+  if (!ready) return false;
+  const json = obj ? JSON.stringify(obj) : '';
+  if (postMode) { postQueue.push({ json, done }); if (!postBusy) postFlush(); return true; }
+  if (!ws || ws.readyState !== 1) return false;
+  if (json) ws.send(json);
+  if (done) done();
+  return true;
 }
 setInterval(() => {
   if (postMode) { if (Date.now() - lastPost > 2500) postFlush(); }
@@ -453,9 +476,11 @@ document.querySelectorAll('nav button').forEach((b) => b.addEventListener('click
 }));
 
 // Buttons that press keys, mouse buttons and power actions.
+const holds = [];
 function holdable(el, down, up) {
   const start = (e) => { e.preventDefault(); el.classList.add('down'); buzz(); down(); };
-  const end = (e) => { if (!el.classList.contains('down')) return; e.preventDefault(); el.classList.remove('down'); up(); };
+  const end = (e) => { if (!el.classList.contains('down')) return; if (e) e.preventDefault(); el.classList.remove('down'); up(); };
+  holds.push(end);
   el.addEventListener('pointerdown', start);
   el.addEventListener('pointerup', end);
   el.addEventListener('pointercancel', end);
@@ -683,7 +708,7 @@ async function keepAwake() {
 }
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) keepAwake();
-  else { releaseA(); flushMotion(); }
+  else letGo();
 });
 
 async function startPointer() {
@@ -727,6 +752,19 @@ function releaseA() {
   aDown = false;
   btnA.classList.remove('down');
   send({ t: 'c', k: 'l', s: 'u' });
+}
+// The page is leaving the screen: nothing may stay pressed on the PC.
+function letGo() {
+  releaseA();
+  holds.forEach((end) => end());
+  clearTimeout(tapTimer);
+  clearTimeout(altTimer);
+  pendingTap = dragging = altHeld = false;
+  gesture = null;
+  touches.clear();
+  pad.classList.remove('dragging');
+  pad.querySelectorAll('.touch').forEach((el) => el.remove());
+  send({ t: 'x' });
 }
 btnA.addEventListener('pointerdown', (e) => { e.preventDefault(); aDown = true; btnA.classList.add('down'); buzz(12); send({ t: 'c', k: 'l', s: 'd' }); });
 btnA.addEventListener('pointerup', (e) => { e.preventDefault(); releaseA(); });
@@ -835,23 +873,65 @@ pad.addEventListener('touchcancel', touchEnd, { passive: false });
 // Whatever changes in the box is typed on the PC: added text is typed,
 // removed text becomes backspaces. Works with any phone keyboard.
 const typing = $('typing');
-let typed = '';
-typing.addEventListener('input', () => {
-  const now = typing.value;
+// Whole characters: an emoji is one, however many pieces it is made of, and
+// takes one Backspace.
+const wholeChar = /\p{RI}\p{RI}|\p{Emoji}(?:\p{EMod}|\uFE0F\u20E3?|[\u{E0020}-\u{E007F}]{1,8})?(?:\u200D\p{Emoji}(?:\p{EMod}|\uFE0F)?){0,8}|./gsu;
+const chars = (text) => text.replace(/[\uD800-\uDFFF]/gu, '').match(wholeChar) || [];
+const typeChunk = 500;  // UTF-16 units in one command; the PC takes up to 1000
+let typed = [];         // the characters of the box that are on the PC
+let unsure = 0;         // of those, the first ones that may not have arrived
+let typingBusy = 0;     // commands waiting for the answer to a post
+let typingRound = 0;    // changes when the box is cleared
+let typeMark = 0, typeWaiting = false;  // whether the PC confirmed the last ones
+
+function sendTyping(obj, change) {
+  const round = typingRound;
+  let waiting = true;
+  typingBusy++;
+  const sent = sendRaw(obj, () => {
+    waiting = false;
+    typingBusy = Math.max(0, typingBusy - 1);
+    if (round === typingRound) change();
+  });
+  if (!sent && waiting) typingBusy--;
+  return sent;
+}
+// Makes the PC's text match the box. Without a connection nothing counts as
+// typed: it is sent when the connection is back.
+function syncTyping() {
+  if (!ready || typingBusy) return;
+  const now = chars(typing.value);
   let same = 0;
   while (same < typed.length && same < now.length && typed[same] === now[same]) same++;
-  for (let i = typed.length - 1; i >= same; i--) send({ t: 'k', k: 'back' });
-  const added = now.slice(same);
-  if (added) send({ t: 's', s: added });
-  typed = now;
-});
-$('clearTyping').addEventListener('click', () => { typing.value = ''; typed = ''; typing.focus(); });
+  if (same === typed.length && same === now.length) return;
+  const erase = () => { typed.pop(); unsure = Math.min(unsure, typed.length); };
+  for (let i = typed.length - 1; i >= same; i--) {
+    // Never erase what may not be there: it would delete other text.
+    if (!sendTyping(i >= unsure ? { t: 'k', k: 'back' } : null, erase)) return;
+  }
+  for (let start = same; start < now.length;) {
+    let end = start, size = 0;
+    while (end < now.length && (end === start || size + now[end].length <= typeChunk)) size += now[end++].length;
+    const part = now.slice(start, end);
+    if (!sendTyping({ t: 's', s: part.join('') }, () => { typed.push(...part); })) return;
+    start = end;
+  }
+  if (!postMode) { typeWaiting = true; sendRaw({ t: 'h', x: ++typeMark }); }
+}
+// The connection was lost before the PC confirmed the last text.
+function typingUnsure() {
+  typeWaiting = false;
+  unsure = typed.length;
+  toast('Check the PC: the last text may be missing');
+}
+typing.addEventListener('input', () => { flushMotion(); syncTyping(); });
+$('clearTyping').addEventListener('click', () => { typing.value = ''; typed = []; unsure = 0; typingRound++; typing.focus(); });
 
 // --- Start ----------------------------------------------------------------------
 const savedButton = document.querySelector('nav button[data-view="' + store.get('view', 'v-point') + '"]');
 if (savedButton) savedButton.click();
 document.addEventListener('pointerdown', keepAwake);
-window.addEventListener('pagehide', () => { releaseA(); if (altHeld) send({ t: 'k', k: 'alt', s: 'u' }); });
+window.addEventListener('pagehide', letGo);
 connect();
 </script>
 </body>
