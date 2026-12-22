@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -62,6 +63,8 @@ struct ServerOptions {
     // A phone silent this long lets go of what it holds; the page is heard
     // at least every 6 s.
     ULONGLONG heldSilenceMs = 8'000;
+    // From connecting to the end of the first request, TLS included.
+    ULONGLONG firstRequestMs = 15'000;
 };
 
 // The small HTTPS and WebSocket server the phone talks to: it serves the
@@ -109,8 +112,8 @@ public:
     void SetRequireApproval(bool require);
     void SetAllowPower(bool allow);
 
-    // Lets go of what silent phones hold and drops those using posts that
-    // went quiet. Call about once a second.
+    // Lets go of what silent phones hold, drops those using posts that went
+    // quiet and cuts connections past their deadline. Call about once a second.
     void Tick();
 
 private:
@@ -131,6 +134,8 @@ private:
     // any of its connections.
     void QueueRelease(const std::string& deviceId);
     std::string StateJson(const Client& client) const;  // needs mutex_
+    // Gives a connection this long from now for its next step.
+    void SetDeadline(SOCKET connection, ULONGLONG milliseconds);
     bool ValidOrigin(const RequestHead& request) const;
     void Notify(ServerEvent event);
 
@@ -145,7 +150,11 @@ private:
 
     mutable std::mutex mutex_;
     std::condition_variable idle_;
-    std::set<SOCKET> connections_;
+    struct Peer {
+        uint32_t address = 0;
+        ULONGLONG deadline = 0;  // GetTickCount64
+    };
+    std::map<SOCKET, Peer> connections_;
     std::vector<std::shared_ptr<Client>> clients_;
     std::vector<DeviceCommand> commands_;
     uint32_t nextId_ = 1;

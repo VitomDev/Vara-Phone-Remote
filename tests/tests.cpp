@@ -37,6 +37,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <set>
 #include <thread>
@@ -1083,6 +1084,56 @@ TEST(ServerLetsGoThroughANewConnection) {
         if (device.deviceId == kDevice) expected.insert(device.id);
     }
     CHECK(expected.size() == 2 && released == expected);
+}
+
+TEST(ServerCutsSlowRequests) {
+    ServerOptions options;
+    options.firstRequestMs = 300;
+    TestServer test(18790, {}, "", options);
+    SOCKET slow = Connect(test.port());
+    CHECK(slow != INVALID_SOCKET);
+    // A byte now and then doesn't buy more time.
+    for (const char c : std::string("GET / HT")) {
+        send(slow, &c, 1, 0);
+        Sleep(60);
+        test.server.Tick();
+    }
+    char byte;
+    const int received = recv(slow, &byte, 1, 0);
+    const int error = WSAGetLastError();
+    closesocket(slow);
+    CHECK(received == 0 || (received < 0 && error != WSAETIMEDOUT));
+    // An open page is not affected.
+    WsClient phone;
+    CHECK(phone.Open(test.port(), test.ws(kDevice), test.origin()));
+    phone.Next();
+    Sleep(400);
+    test.server.Tick();
+    phone.SendFrame(websocket::kPing, "x");
+    CHECK(phone.Next().opcode == websocket::kPong);
+}
+
+TEST(ServerLimitsConnectionsPerPhone) {
+    TestServer test;
+    std::vector<SOCKET> open;
+    for (int i = 0; i < 12; ++i) open.push_back(Connect(test.port()));
+    Sleep(100);
+    CHECK(Request(test.port(), Get("/api/ping")).status == 0);
+    for (const SOCKET connection : open) closesocket(connection);
+    CHECK(WaitFor([&] { return Request(test.port(), Get("/api/ping")).status == 403; }));
+}
+
+TEST(ServerRefusesTooManyPhones) {
+    TestServer test;
+    std::vector<std::unique_ptr<WsClient>> phones;
+    for (int i = 0; i < 8; ++i) {
+        phones.push_back(std::make_unique<WsClient>());
+        CHECK(phones.back()->Open(test.port(), test.ws(kDevice), test.origin()));
+    }
+    CHECK(Request(test.port(), "POST /api/in?t=" + std::string(kToken) + "&d=" + kOtherDevice + " HTTP/1.1\r\nHost: 127.0.0.1:" +
+                                   std::to_string(test.port()) + "\r\nOrigin: " + test.origin() + "\r\nContent-Length: 0\r\n\r\n")
+              .status == 503);
+    CHECK(test.server.Devices().size() == 8);
 }
 
 TEST(ServerStopsAndDisconnects) {

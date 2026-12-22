@@ -386,6 +386,12 @@ void TrayApp::CheckNetwork() {
     const ULONGLONG now = GetTickCount64();
     if (now - lastNetworkCheck_ < kNetworkCheckMs) return;
     lastNetworkCheck_ = now;
+    // Right after changing networks the new address may not take a server yet,
+    // and a busy port may be free later: keep trying.
+    if (state_ == ServerState::PortBusy) {
+        StartServer();
+        return;
+    }
     if (state_ != ServerState::Running && state_ != ServerState::NoNetwork) return;
     const auto address = FindLocalAddress();
     // Joined a network, or moved to another one: listen on the new address.

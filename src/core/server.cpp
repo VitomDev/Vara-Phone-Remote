@@ -16,6 +16,8 @@ namespace {
 constexpr size_t kMaxHeadBytes = 16 * 1024;
 constexpr size_t kMaxBodyBytes = 16 * 1024;
 constexpr size_t kMaxConnections = 32;
+// One device can't take them all; a browser opens about six.
+constexpr size_t kMaxConnectionsPerPeer = 12;
 constexpr size_t kMaxClients = 8;
 constexpr DWORD kHttpTimeoutMs = 30'000;
 // A WebSocket that stays silent this long is gone: the page pings every 3 s.
@@ -172,7 +174,7 @@ void Server::Stop() {
     if (acceptThread_.joinable()) acceptThread_.join();
 
     std::unique_lock lock(mutex_);
-    for (const SOCKET connection : connections_) shutdown(connection, SD_BOTH);
+    for (const auto& [connection, peer] : connections_) shutdown(connection, SD_BOTH);
     idle_.wait(lock, [this] { return connections_.empty(); });
     // Phones that posted have no connection to end; forget them too.
     for (const auto& client : clients_) {
@@ -261,6 +263,11 @@ void Server::Tick() {
     {
         std::lock_guard lock(mutex_);
         const ULONGLONG now = GetTickCount64();
+        // The timeouts on the socket start over with every byte; this one
+        // doesn't. The connection's own thread closes it.
+        for (const auto& [connection, peer] : connections_) {
+            if (now > peer.deadline) shutdown(connection, SD_BOTH);
+        }
         for (const auto& client : clients_) {
             const ULONGLONG silence = now - client->lastSeen;
             if (!client->webSocket && silence > kPostSilenceMs) gone.push_back(client);
@@ -274,6 +281,13 @@ void Server::Tick() {
     }
     if (released) Notify(ServerEvent::Commands);
     for (const auto& client : gone) RemoveClient(client);
+}
+
+void Server::SetDeadline(SOCKET connection, ULONGLONG milliseconds) {
+    std::lock_guard lock(mutex_);
+    if (const auto it = connections_.find(connection); it != connections_.end()) {
+        it->second.deadline = GetTickCount64() + milliseconds;
+    }
 }
 
 void Server::Notify(ServerEvent event) {
@@ -375,6 +389,9 @@ void Server::AcceptLoop() {
         const SOCKET connection = accept(listener_, reinterpret_cast<sockaddr*>(&peer), &peerSize);
         if (connection == INVALID_SOCKET) {
             if (!running_) return;
+            // Usually a phone that left before it was let in; anything
+            // lasting (no memory, the network gone) must not spin.
+            if (WSAGetLastError() != WSAECONNRESET) Sleep(100);
             continue;
         }
         const uint32_t peerAddress = ntohl(peer.sin_addr.s_addr);
@@ -385,11 +402,13 @@ void Server::AcceptLoop() {
         }
         {
             std::lock_guard lock(mutex_);
-            if (!running_ || connections_.size() >= kMaxConnections) {
+            const auto same = std::count_if(connections_.begin(), connections_.end(),
+                                            [&](const auto& item) { return item.second.address == peerAddress; });
+            if (!running_ || connections_.size() >= kMaxConnections || static_cast<size_t>(same) >= kMaxConnectionsPerPeer) {
                 closesocket(connection);
                 continue;
             }
-            connections_.insert(connection);
+            connections_[connection] = {peerAddress, GetTickCount64() + options_.firstRequestMs};
         }
         // A stalled phone cannot hold a connection forever.
         const DWORD timeout = kHttpTimeoutMs;
@@ -439,6 +458,8 @@ void Server::Serve(SOCKET socket, uint32_t peer) {
         }
         std::string body = buffer.substr(0, bodyLength);
         buffer.erase(0, bodyLength);
+        // For the answer and, on the same connection, the next request.
+        SetDeadline(socket, kHttpTimeoutMs);
         if (request->path == "/ws") {
             ServeWebSocket(connection, *request, peer);
             return;
@@ -492,13 +513,16 @@ bool Server::HandlePost(Connection& connection, const RequestHead& request, cons
         }
         if (!client) {
             client = AddClient(request, deviceId, peer, false);
-            if (!client) return connection.Error(503);
-            added = true;
+            added = client != nullptr;
         }
-        client->lastSeen = GetTickCount64();
-        client->quiet = false;
-        client->outbox.clear();  // the answer below carries the state
+        if (client) {
+            client->lastSeen = GetTickCount64();
+            client->quiet = false;
+            client->outbox.clear();  // the answer below carries the state
+        }
     }
+    // Answered without the lock: a slow phone must not hold up the others.
+    if (!client) return connection.Error(503);
     if (added) Notify(client->info.approved ? ServerEvent::DevicesChanged : ServerEvent::ApprovalRequested);
 
     // One command per line.
@@ -556,6 +580,9 @@ void Server::ServeWebSocket(Connection& connection, const RequestHead& request, 
             client->outbox.clear();
             closeAfterSending = client->denied;
             if (GetTickCount64() - client->lastSeen > kWebSocketSilenceMs) open = false;
+            if (const auto it = connections_.find(connection.Socket()); it != connections_.end()) {
+                it->second.deadline = GetTickCount64() + kHttpTimeoutMs;
+            }
         }
         for (const std::string& message : outgoing) {
             if (!connection.Write(websocket::EncodeFrame(websocket::kText, message))) open = false;
