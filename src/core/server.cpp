@@ -30,8 +30,9 @@ constexpr ULONGLONG kMaxRefusalMs = 10 * 60'000;
 constexpr size_t kMaxIncomingFrame = kMaxCommandBytes;
 // Commands waiting for the app; a phone can't pile up more than this.
 constexpr size_t kMaxQueuedCommands = 2000;
-// Pages whose last post is remembered.
-constexpr size_t kMaxBatches = 64;
+// Pages whose last post is remembered, for each phone and for all of them.
+constexpr size_t kMaxBatchesPerPhone = 32;
+constexpr size_t kMaxBatches = 1024;
 // How long the answer to a post waits to say what was typed.
 constexpr auto kReportWait = std::chrono::seconds(2);
 
@@ -584,10 +585,15 @@ std::shared_ptr<Server::Batch> Server::TakeBatch(const std::string& deviceId, co
         }
     }
     batches_[key] = batch;
-    if (batches_.size() > kMaxBatches) {
-        batches_.erase(std::min_element(batches_.begin(), batches_.end(),
-                                        [](const auto& a, const auto& b) { return a.second->at < b.second->at; }));
-    }
+    // One phone can't make Vara forget the posts of another. Keys start with
+    // the phone's id, which has always the same length.
+    const auto older = [](const auto& a, const auto& b) { return a.second->at < b.second->at; };
+    const auto first = batches_.lower_bound(deviceId);
+    auto last = first;
+    size_t count = 0;
+    for (; last != batches_.end() && last->first.starts_with(deviceId); ++last) ++count;
+    if (count > kMaxBatchesPerPhone) batches_.erase(std::min_element(first, last, older));
+    if (batches_.size() > kMaxBatches) batches_.erase(std::min_element(batches_.begin(), batches_.end(), older));
     return batch;
 }
 
@@ -615,7 +621,7 @@ bool Server::HandlePost(Connection& connection, const RequestHead& request, cons
             client->lastSeen = GetTickCount64();
             client->quiet = false;
             client->outbox.clear();  // the answer below carries the state
-            if (!body.empty()) batch = TakeBatch(deviceId, request, fresh);
+            if (!body.empty() && client->info.approved) batch = TakeBatch(deviceId, request, fresh);
         }
     }
     // Answered without the lock: a slow phone must not hold up the others.

@@ -1157,8 +1157,9 @@ constexpr char kPage[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 constexpr char kOtherPage[] = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 // A post from the page, its number and the run it knows.
-std::string PostFrom(TestServer& test, const std::string& page, int number, const std::string& run, const std::string& body) {
-    return Request(test.port(), "POST /api/in?t=" + std::string(kToken) + "&d=" + kDevice + "&p=" + page +
+std::string PostFrom(TestServer& test, const std::string& page, int number, const std::string& run, const std::string& body,
+                     const char* device = kDevice) {
+    return Request(test.port(), "POST /api/in?t=" + std::string(kToken) + "&d=" + device + "&p=" + page +
                                     "&n=" + std::to_string(number) + "&r=" + run + " HTTP/1.1\r\nHost: 127.0.0.1:" +
                                     std::to_string(test.port()) + "\r\nOrigin: " + test.origin() +
                                     "\r\nConnection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body)
@@ -1188,6 +1189,18 @@ TEST(ServerRunsAPostOnlyOnce) {
     CHECK(PostFrom(test, kOtherPage, 1, run, "{\"t\":\"s\",\"s\":\"e\",\"n\":1}").find("\"done\":[[1,1]]") != std::string::npos);
     CHECK(PostFrom(test, kPage, 3, run, "{\"t\":\"s\",\"s\":\"f\",\"n\":4}").find("\"done\":[[4,1]]") != std::string::npos);
     CHECK(app.typed == L"<abcdef");
+}
+
+TEST(ServerRemembersThePostsOfEachPhone) {
+    TestServer test(18790, {kDevice, kOtherDevice});
+    const std::string run = RunOf(PostFrom(test, kPage, 0, "", ""));
+    const std::string body = "{\"t\":\"m\",\"x\":1,\"y\":1}";
+    PostFrom(test, kPage, 1, run, body);
+    // Another phone opens the page many times.
+    for (int i = 0; i < 80; ++i) PostFrom(test, GenerateToken(), 1, run, body, kOtherDevice);
+    CHECK(test.server.TakeCommands().size() == 81);
+    PostFrom(test, kPage, 1, run, body);
+    CHECK(test.server.TakeCommands().empty());
 }
 
 TEST(ServerRunsAPostOnceEvenWhileItIsBeingTyped) {
