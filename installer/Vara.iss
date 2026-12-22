@@ -106,7 +106,9 @@ end;
 
 function InitializeSetup: Boolean;
 begin
-  IsUpgrade := RegKeyExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#SetupSetting("AppId")}_is1');
+  // SetupSetting gives the AppId as written above, with its doubled brace;
+  // ExpandConstant turns it into the real one.
+  IsUpgrade := RegKeyExists(HKCU, ExpandConstant('Software\Microsoft\Windows\CurrentVersion\Uninstall\{#SetupSetting("AppId")}_is1'));
   Result := True;
 end;
 
