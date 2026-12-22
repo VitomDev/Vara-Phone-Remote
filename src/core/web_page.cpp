@@ -896,7 +896,7 @@ let typed = [];         // the characters of the box that are on the PC
 let unsure = 0;         // of those, the first ones that may not have arrived
 let typingRound = 0;    // changes when the box is cleared
 let typingNumber = 0;
-let typingRefused = false;
+let typingDone = false, typingRefused = false;  // since the last answer to all of it
 const typingSent = new Map();  // by number, what the PC hasn't answered yet
 
 // `apply` gets how much of it was done, once the PC says so.
@@ -946,12 +946,14 @@ function typedOnPc(answers) {
     if (!sent) continue;
     any = typingSent.delete(n);
     if (sent.round === typingRound) sent.apply(count);
+    if (count > 0) typingDone = true;
     if (count < sent.size) typingRefused = true;
   }
   if (!any || typingSent.size) return;
-  if (!typingRefused) { syncTyping(); return; }
+  const again = typingDone || !typingRefused;
+  typingDone = typingRefused = false;
+  if (again) { syncTyping(); return; }  // the rest, when it was too much at once
   // Not again until something changes: the PC may be locked for long.
-  typingRefused = false;
   toast('The PC didn\'t take the last text');
 }
 // The connection was lost before the PC said whether it typed these.
