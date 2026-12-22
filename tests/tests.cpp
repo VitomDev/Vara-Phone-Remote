@@ -846,6 +846,61 @@ TEST(RetriesReleasesWindowsDidNotTake) {
     CHECK(fake.Take() == "L- ");
 }
 
+TEST(DropsTheReleaseOfAPressWindowsDidNotTake) {
+    FakeInput fake;
+    InputInjector input(fake.Backend());
+    // Pressed with the lock screen up, let go there or once it is gone: the
+    // release must not reach whatever is under the pointer.
+    for (const UINT acceptsAtRelease : {0u, 1000u}) {
+        fake.accepts = 0;
+        input.Button(MouseButton::Right, 'd');
+        CHECK(!input.Key("alt", 'd'));
+        fake.accepts = acceptsAtRelease;
+        input.Button(MouseButton::Right, 'u');
+        input.Key("alt", 'u');
+        fake.accepts = 1000;
+        input.RetryReleases();
+        CHECK(fake.Take().empty());
+        input.ReleaseAll();
+        CHECK(fake.Take().empty());
+    }
+
+    // Down before, and pressed again by another phone while it was up: it is
+    // still down and has to be let go.
+    CHECK(input.Key("ctrl", 'd', 1));
+    fake.accepts = 0;
+    CHECK(!input.Key("ctrl+c", 'd', 2));
+    input.ReleaseAll(2);
+    input.ReleaseAll(1);
+    fake.accepts = 1000;
+    fake.Take();
+    input.RetryReleases();
+    CHECK(fake.Take() == "17- ");
+
+    // And the next press works as ever.
+    input.Button(MouseButton::Left, 'p');
+    CHECK(fake.Take() == "L+ L- ");
+}
+
+TEST(SaysHowMuchTextWindowsTook) {
+    FakeInput fake;
+    InputInjector input(fake.Backend());
+    CHECK(input.Type(L"one\r\ntwo\x01") == 9);
+    CHECK(input.Type(L"\x01") == 1);
+    fake.accepts = 0;
+    CHECK(input.Type(L"abc") == 0);
+    CHECK(!input.Key("back", 'p'));
+    fake.accepts = 3;  // the second one's press got through
+    CHECK(input.Type(L"abc") == 2);
+    fake.accepts = 2;
+    CHECK(input.Type(L"\x01\nbc") == 2);
+    fake.accepts = 1;  // Ctrl but not C
+    CHECK(!input.Key("ctrl+c", 'p'));
+    fake.accepts = 1000;
+    CHECK(input.Key("back", 'p'));
+    CHECK(!input.Key("nothing", 'p'));
+}
+
 TEST(APhoneOnlyLetsGoOfWhatItHolds) {
     FakeInput fake;
     InputInjector input(fake.Backend());

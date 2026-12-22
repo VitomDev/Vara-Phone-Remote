@@ -66,9 +66,11 @@ public:
     // In wheel notches; fractions add up across calls.
     void Wheel(double vertical, double horizontal);
     // A key combination, pressed ('p') or held down ('d') and released ('u').
+    // False for unknown names, and when Windows didn't take the press.
     bool Key(std::string_view combo, char state, uint32_t phone = 0);
     // Types text as Unicode characters; line breaks become Enter, tabs Tab.
-    void Type(std::wstring_view text);
+    // Returns how much of it Windows took, in UTF-16 units.
+    size_t Type(std::wstring_view text);
 
     // Lets go of everything a phone still holds down (buttons and keys), when
     // it disconnects or goes quiet while holding something.
@@ -80,7 +82,9 @@ public:
     void RetryReleases();
 
 private:
-    void Send(const std::vector<INPUT>& inputs);
+    // Returns how many of the inputs were taken. Releases of what isn't down
+    // are left out: whatever is under the pointer would get them on their own.
+    size_t Send(const std::vector<INPUT>& inputs);
 
     InputBackend backend_;
     double x_ = 0;
@@ -91,8 +95,10 @@ private:
     double wheelH_ = 0;
     std::map<MouseButton, std::set<uint32_t>> buttons_;    // the phones holding each
     std::map<WORD, std::multiset<uint32_t>> keys_;         // once per combination held
-    std::set<MouseButton> lateButtons_;                    // still to be let go
-    std::set<WORD> lateKeys_;
+    // What Windows took as pressed and not yet as released. Without a holder,
+    // it is still to be let go.
+    std::set<MouseButton> downButtons_;
+    std::set<WORD> downKeys_;
 };
 
 }  // namespace vara

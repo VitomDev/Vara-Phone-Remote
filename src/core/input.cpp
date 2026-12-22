@@ -85,11 +85,11 @@ DWORD ButtonFlag(MouseButton button, bool down) {
     return 0;
 }
 
-// The button an event lets go of, if it does.
-std::optional<MouseButton> ReleasedButton(const INPUT& input) {
+// The button an event presses or lets go of, if it does.
+std::optional<MouseButton> ButtonIn(const INPUT& input, bool down) {
     if (input.type != INPUT_MOUSE) return std::nullopt;
     for (const MouseButton button : {MouseButton::Left, MouseButton::Right, MouseButton::Middle}) {
-        if (input.mi.dwFlags == ButtonFlag(button, false)) return button;
+        if (input.mi.dwFlags == ButtonFlag(button, down)) return button;
     }
     return std::nullopt;
 }
@@ -276,13 +276,15 @@ bool InputInjector::Key(std::string_view combo, char state, uint32_t phone) {
             if (holders.empty()) inputs.push_back(KeyInput(*it, false));
         }
     }
-    Send(inputs);
-    return true;
+    // The presses go first.
+    const size_t taken = Send(inputs);
+    return state == 'u' || taken >= keys->size();
 }
 
-void InputInjector::Type(std::wstring_view text) {
+size_t InputInjector::Type(std::wstring_view text) {
     RetryReleases();
     std::vector<INPUT> inputs;
+    std::vector<size_t> ends;  // where in the text each press and release ends
     for (size_t i = 0; i < text.size(); ++i) {
         const wchar_t c = text[i];
         if (c == L'\r') {
@@ -292,6 +294,7 @@ void InputInjector::Type(std::wstring_view text) {
             const WORD key = c == L'\t' ? VK_TAB : VK_RETURN;
             inputs.push_back(KeyInput(key, true));
             inputs.push_back(KeyInput(key, false));
+            ends.push_back(i + 1);
             continue;
         }
         if (c < 0x20) continue;
@@ -302,8 +305,11 @@ void InputInjector::Type(std::wstring_view text) {
         inputs.push_back(input);
         input.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
         inputs.push_back(input);
+        ends.push_back(i + 1);
     }
-    Send(inputs);
+    const size_t taken = Send(inputs);
+    if (taken == inputs.size()) return text.size();
+    return taken == 0 ? 0 : ends[(taken - 1) / 2];
 }
 
 void InputInjector::ReleaseAll(uint32_t phone) {
@@ -332,42 +338,47 @@ void InputInjector::ReleaseAll() {
 }
 
 void InputInjector::RetryReleases() {
-    if (lateButtons_.empty() && lateKeys_.empty()) return;
     std::vector<INPUT> inputs;
-    for (const MouseButton button : lateButtons_) {
-        // Pressed again since: its own release comes later.
+    for (const MouseButton button : downButtons_) {
         if (buttons_[button].empty()) inputs.push_back(MouseInput(ButtonFlag(button, false)));
     }
-    for (const WORD key : lateKeys_) {
+    for (const WORD key : downKeys_) {
         if (keys_[key].empty()) inputs.push_back(KeyInput(key, false));
     }
-    lateButtons_.clear();
-    lateKeys_.clear();
     Send(inputs);
 }
 
-void InputInjector::Send(const std::vector<INPUT>& inputs) {
-    if (inputs.empty()) return;
-    // Windows takes none, or only the first ones, while the lock screen or a
-    // UAC prompt is up. A release it didn't take must not leave the key down.
-    std::set<MouseButton> untakenButtons;  // pressed and not taken either
-    std::set<WORD> untakenKeys;
-    for (size_t i = backend_.send(inputs); i < inputs.size(); ++i) {
-        const INPUT& input = inputs[i];
-        if (const auto button = ReleasedButton(input)) {
-            if (untakenButtons.erase(*button) == 0) lateButtons_.insert(*button);
-        } else if (input.type == INPUT_KEYBOARD && input.ki.wVk != 0) {
-            if (!(input.ki.dwFlags & KEYEVENTF_KEYUP)) {
-                untakenKeys.insert(input.ki.wVk);
-            } else if (untakenKeys.erase(input.ki.wVk) == 0) {
-                lateKeys_.insert(input.ki.wVk);
+size_t InputInjector::Send(const std::vector<INPUT>& inputs) {
+    // Follows what is down through the inputs, the first `count` of them.
+    // Returns those that make sense: no release without its press.
+    const auto follow = [](const std::vector<INPUT>& events, size_t count, std::set<MouseButton>& buttons, std::set<WORD>& keys) {
+        std::vector<INPUT> kept;
+        for (size_t i = 0; i < count; ++i) {
+            const INPUT& input = events[i];
+            if (const auto released = ButtonIn(input, false)) {
+                if (buttons.erase(*released) == 0) continue;
+            } else if (const auto pressed = ButtonIn(input, true)) {
+                buttons.insert(*pressed);
+            } else if (input.type == INPUT_KEYBOARD && input.ki.wVk != 0) {
+                if (!(input.ki.dwFlags & KEYEVENTF_KEYUP)) {
+                    keys.insert(input.ki.wVk);
+                } else if (keys.erase(input.ki.wVk) == 0) {
+                    continue;
+                }
             }
-        } else if (input.type == INPUT_MOUSE) {
-            for (const MouseButton pressed : {MouseButton::Left, MouseButton::Right, MouseButton::Middle}) {
-                if (input.mi.dwFlags == ButtonFlag(pressed, true)) untakenButtons.insert(pressed);
-            }
+            kept.push_back(input);
         }
-    }
+        return kept;
+    };
+    std::set<MouseButton> buttons = downButtons_;
+    std::set<WORD> keys = downKeys_;
+    const std::vector<INPUT> events = follow(inputs, inputs.size(), buttons, keys);
+    if (events.empty()) return 0;
+    // Windows takes none, or only the first ones, while the lock screen or a
+    // UAC prompt is up.
+    const size_t taken = std::min<size_t>(backend_.send(events), events.size());
+    follow(events, taken, downButtons_, downKeys_);
+    return taken;
 }
 
 }  // namespace vara
